@@ -1,0 +1,495 @@
+"""Transport-independent JSON API.
+
+``handle(method, path, body)`` is used both by the HTTP server (web app) and by the
+stdio sidecar that the Tauri desktop app talks to — one implementation, two
+transports, no network port needed for the desktop app.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
+
+from . import __version__
+from .benchmark import list_benchmarks, results as bench_results, verify_group, load_benchmark
+from .config import flatten
+from .store import Store, global_config, read_json, register_workspace
+
+_routes: list[tuple[str, re.Pattern, Callable]] = []
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def route(method: str, pattern: str) -> Callable:
+    rx = re.compile("^" + re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", pattern) + "$")
+
+    def deco(fn: Callable) -> Callable:
+        _routes.append((method, rx, fn))
+        return fn
+
+    return deco
+
+
+class Api:
+    def __init__(self, store: Store):
+        self.store = store
+        self._metric_cache: dict[str, dict] = {}
+        self._lock = threading.Lock()
+
+    def handle(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        parts = urlsplit(path)
+        q = {k: v[-1] for k, v in parse_qs(parts.query).items()}
+        for m, rx, fn in _routes:
+            if m != method:
+                continue
+            mt = rx.match(parts.path)
+            if mt:
+                try:
+                    return 200, fn(self, q=q, body=body, **mt.groupdict())
+                except ApiError as e:
+                    return e.status, {"error": str(e)}
+                except KeyError as e:
+                    return 404, {"error": f"not found: {e}"}
+                except FileNotFoundError as e:
+                    return 404, {"error": str(e)}
+                except Exception as e:  # noqa: BLE001 - surface errors to the UI
+                    import traceback
+
+                    return 500, {"error": f"{type(e).__name__}: {e}", "traceback": traceback.format_exc()[-4000:]}
+        return 404, {"error": f"no route for {method} {parts.path}"}
+
+    # ------------------------------------------------------------- helpers
+    def refresh_stale(self, runs: list[dict]) -> None:
+        """Mark runs whose process died without finishing as crashed."""
+        host = socket.gethostname().split(".")[0]
+        for r in runs:
+            if r.get("status") != "running" or r.get("host") != host or not r.get("pid"):
+                continue
+            try:
+                os.kill(int(r["pid"]), 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+            if not alive:
+                m = self.store.load_manifest(r["id"])
+                if m and m.get("status") == "running" and (m.get("heartbeat") or 0) < time.time() - 10:
+                    m["status"] = "crashed"
+                    m["ended"] = m.get("heartbeat") or time.time()
+                    m.setdefault("outcome", {})["error"] = {"type": "crashed", "message": "process ended without finishing the run"}
+                    self.store.save_manifest(m)
+                    r["status"] = "crashed"
+
+    def metrics(self, run_id: str) -> dict[str, list]:
+        """Incrementally parsed metrics.jsonl (cheap to poll for live runs)."""
+        path = self.store.run_dir(run_id) / "metrics.jsonl"
+        with self._lock:
+            c = self._metric_cache.get(run_id)
+            if c is None or not path.exists() or path.stat().st_size < c["offset"]:
+                c = {"offset": 0, "data": {}}
+            if path.exists():
+                size = path.stat().st_size
+                if size > c["offset"]:
+                    with open(path, "rb") as f:
+                        f.seek(c["offset"])
+                        chunk = f.read()
+                    end = chunk.rfind(b"\n") + 1
+                    for line in chunk[:end].splitlines():
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        for k, v in rec["m"].items():
+                            c["data"].setdefault(k, []).append((rec["s"], v, rec.get("t")))
+                    c["offset"] += end
+            self._metric_cache[run_id] = c
+            if len(self._metric_cache) > 2000:
+                self._metric_cache.pop(next(iter(self._metric_cache)))
+            return c["data"]
+
+
+def lttb(points: list, n: int) -> list:
+    """Largest-Triangle-Three-Buckets downsampling (keeps spikes visible)."""
+    pts = [p for p in points if p[1] is not None and isinstance(p[1], (int, float)) and math.isfinite(p[1])]
+    if n >= len(pts) or n < 3:
+        return pts
+    out = [pts[0]]
+    every = (len(pts) - 2) / (n - 2)
+    a = 0
+    for i in range(n - 2):
+        s, e = int(i * every) + 1, int((i + 1) * every) + 1
+        ns, ne = e, min(int((i + 2) * every) + 1, len(pts))
+        avg_x = sum(p[0] for p in pts[ns:ne]) / max(1, ne - ns)
+        avg_y = sum(p[1] for p in pts[ns:ne]) / max(1, ne - ns)
+        ax, ay = pts[a][0], pts[a][1]
+        best, best_area = s, -1.0
+        for j in range(s, min(e, len(pts))):
+            area = abs((ax - avg_x) * (pts[j][1] - ay) - (ax - pts[j][0]) * (avg_y - ay))
+            if area > best_area:
+                best, best_area = j, area
+        out.append(pts[best])
+        a = best
+    out.append(pts[-1])
+    return out
+
+
+def _light(r: dict) -> dict:
+    keys = ("id", "name", "kind", "status", "benchmark", "sweep", "trial", "parent", "parent_step", "rerun_of", "group_key", "seed",
+            "device", "device_class", "accelerator", "host", "commit_sha", "dirty", "created", "updated", "ended", "tags", "best", "best_metric")
+    out = {k: r.get(k) for k in keys}
+    summ = r.get("summary") or {}
+    out["metrics"] = {k: {"last": v.get("last"), "min": v.get("min"), "max": v.get("max")} for k, v in summ.items()}
+    out["config"] = r.get("config")
+    return out
+
+
+# =========================================================================== routes
+
+
+@route("GET", "/api/info")
+def info(api: Api, q: dict, body: Any) -> dict:
+    cfg = global_config()
+    return {
+        "version": __version__,
+        "workspace": str(api.store.root),
+        "project": str(api.store.project_dir),
+        "project_name": api.store.project_dir.name,
+        "workspaces": [w for w in cfg.get("workspaces", []) if Path(w).exists()],
+        "host": socket.gethostname().split(".")[0],
+    }
+
+
+@route("POST", "/api/workspace")
+def switch_workspace(api: Api, q: dict, body: Any) -> dict:
+    path = Path((body or {}).get("path", "")).expanduser()
+    if not path.exists():
+        raise ApiError(400, f"path does not exist: {path}")
+    root = path if path.name == ".sx" else path / ".sx"
+    api.store = Store(root)
+    api._metric_cache.clear()
+    register_workspace(api.store.root)
+    return info(api, {}, None)
+
+
+@route("GET", "/api/overview")
+def overview(api: Api, q: dict, body: Any) -> dict:
+    runs = api.store.query_runs()
+    api.refresh_stale(runs)
+    status: dict[str, int] = {}
+    kinds: dict[str, int] = {}
+    for r in runs:
+        status[r["status"]] = status.get(r["status"], 0) + 1
+        kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+    benches = []
+    for b in list_benchmarks(api.store):
+        try:
+            res = bench_results(api.store, b["id"])
+            top = res["groups"][0] if res["groups"] else None
+            benches.append({"id": b["id"], "metric": b["metric"], "mode": b["mode"], "groups": len(res["groups"]), "best": top and {k: top[k] for k in ("name", "mean", "std", "n", "level")}})
+        except Exception:  # noqa: BLE001
+            benches.append({"id": b["id"], "metric": b.get("metric")})
+    devices = [read_json(p) for p in sorted((api.store.root / "devices").glob("*.json"))]
+    return {
+        "counts": {"runs": len(runs), "status": status, "kinds": kinds, "sweeps": len(api.store.list_sweeps()),
+                   "evals": len(api.store.list_evals()), "checkpoints_bytes": _ckpt_bytes(api.store)},
+        "running": [_light(r) for r in runs if r["status"] == "running"][:20],
+        "recent": [_light(r) for r in runs[:12]],
+        "benchmarks": benches,
+        "sweeps": api.store.list_sweeps()[:8],
+        "devices": devices,
+    }
+
+
+def _ckpt_bytes(store: Store) -> int:
+    with store.db() as con:
+        row = con.execute("SELECT COALESCE(SUM(size),0) FROM checkpoints WHERE kept=1").fetchone()
+    return int(row[0])
+
+
+@route("GET", "/api/runs")
+def list_runs(api: Api, q: dict, body: Any) -> dict:
+    where, params = [], []
+    for col in ("kind", "status", "sweep", "benchmark", "device", "group_key"):
+        if q.get(col):
+            vals = q[col].split(",")
+            where.append(f"{col} IN ({','.join('?' * len(vals))})")
+            params += vals
+    if q.get("q"):
+        where.append("(id LIKE ? OR name LIKE ? OR tags LIKE ? OR config LIKE ?)")
+        params += [f"%{q['q']}%"] * 4
+    runs = api.store.query_runs(" AND ".join(where), tuple(params), limit=int(q.get("limit", 2000)))
+    api.refresh_stale(runs)
+    return {"runs": [_light(r) for r in runs]}
+
+
+@route("GET", "/api/runs/{rid}")
+def get_run(api: Api, q: dict, body: Any, rid: str) -> dict:
+    rid = api.store.resolve_run(rid)
+    m = api.store.load_manifest(rid)
+    if m is None:
+        raise KeyError(rid)
+    api.refresh_stale([{"id": rid, "status": m.get("status"), "host": (m.get("hardware") or {}).get("host"), "pid": m.get("pid")}])
+    m = api.store.load_manifest(rid) or m
+    d = api.store.run_dir(rid)
+    cks = {c["step"]: c for c in api.store.checkpoints(rid)}
+    for c in m.get("checkpoints", []):
+        ic = cks.get(c["step"], {})
+        c["pinned"] = bool(ic.get("pinned"))
+        c["on_disk"] = (d / c["path"]).exists()
+    children = api.store.query_runs("parent=?", (rid,))
+    reruns = api.store.query_runs("rerun_of=?", (rid,))
+    level = None
+    if m.get("benchmark") and m.get("group_key"):
+        try:
+            spec = load_benchmark(api.store, m["benchmark"])
+            group = api.store.query_runs("group_key=? AND status='finished'", (m["group_key"],))
+            level = verify_group(group, spec) | {"runs": [g["id"] for g in group]}
+        except FileNotFoundError:
+            pass
+    return {
+        "manifest": m,
+        "notes": (d / "notes.md").read_text(encoding="utf-8") if (d / "notes.md").exists() else "",
+        "children": [_light(c) for c in children],
+        "reruns": [_light(c) for c in reruns],
+        "evals": api.store.list_evals("run_id=?", (rid,)),
+        "has_output": (d / "output.log").exists(),
+        "has_diff": (d / "code.diff").exists(),
+        "metric_keys": sorted(api.metrics(rid).keys()),
+        "verification": level,
+    }
+
+
+@route("GET", "/api/runs/{rid}/metrics")
+def run_metrics(api: Api, q: dict, body: Any, rid: str) -> dict:
+    data = api.metrics(rid)
+    keys = q["keys"].split(",") if q.get("keys") else list(data)
+    n = int(q.get("max_points", 1000))
+    return {"run": rid, "series": {k: lttb(data.get(k, []), n) for k in keys}}
+
+
+@route("GET", "/api/compare")
+def compare(api: Api, q: dict, body: Any) -> dict:
+    ids = [i for i in q.get("runs", "").split(",") if i]
+    n = int(q.get("max_points", 600))
+    keys = q["keys"].split(",") if q.get("keys") else None
+    runs, series = [], {}
+    configs = {}
+    for rid in ids:
+        m = api.store.load_manifest(rid)
+        if not m:
+            continue
+        runs.append({"id": rid, "name": m.get("name"), "status": m.get("status"), "seed": (m.get("randomness") or {}).get("seed"),
+                     "device": (m.get("hardware") or {}).get("device"), "accelerator": (m.get("hardware") or {}).get("accelerator")})
+        configs[rid] = flatten(m.get("config") or {})
+        data = api.metrics(rid)
+        for k in keys or data.keys():
+            series.setdefault(k, {})[rid] = lttb(data.get(k, []), n)
+    all_keys = sorted({k for c in configs.values() for k in c})
+    diff = {k: {r: configs[r].get(k) for r in configs} for k in all_keys if len({json.dumps(configs[r].get(k), default=str) for r in configs}) > 1}
+    same = {k: next(iter(configs.values())).get(k) for k in all_keys if k not in diff} if configs else {}
+    return {"runs": runs, "series": series, "config_diff": diff, "config_same": same}
+
+
+@route("GET", "/api/runs/{rid}/output")
+def run_output(api: Api, q: dict, body: Any, rid: str) -> dict:
+    p = api.store.run_dir(rid) / "output.log"
+    if not p.exists():
+        return {"text": ""}
+    n = int(q.get("tail", 200_000))
+    size = p.stat().st_size
+    with open(p, "rb") as f:
+        f.seek(max(0, size - n))
+        return {"text": f.read().decode("utf-8", "replace"), "truncated": size > n}
+
+
+@route("GET", "/api/runs/{rid}/diff")
+def run_code_diff(api: Api, q: dict, body: Any, rid: str) -> dict:
+    p = api.store.run_dir(rid) / "code.diff"
+    return {"text": p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""}
+
+
+@route("PUT", "/api/runs/{rid}/notes")
+def put_notes(api: Api, q: dict, body: Any, rid: str) -> dict:
+    p = api.store.run_dir(rid) / "notes.md"
+    p.write_text((body or {}).get("text", ""), encoding="utf-8")
+    return {"ok": True}
+
+
+@route("PUT", "/api/runs/{rid}/meta")
+def put_meta(api: Api, q: dict, body: Any, rid: str) -> dict:
+    m = api.store.load_manifest(rid)
+    if not m:
+        raise KeyError(rid)
+    if "tags" in (body or {}):
+        m["tags"] = sorted({str(t) for t in body["tags"] if str(t).strip()})
+    if "name" in (body or {}):
+        m["name"] = body["name"] or None
+    api.store.save_manifest(m)
+    return {"ok": True, "tags": m["tags"], "name": m.get("name")}
+
+
+@route("POST", "/api/runs/{rid}/pin")
+def pin(api: Api, q: dict, body: Any, rid: str) -> dict:
+    from .retention import set_pinned
+
+    set_pinned(api.store, rid, int(body["step"]), bool(body.get("pinned", True)))
+    return {"ok": True}
+
+
+@route("GET", "/api/diff")
+def manifest_diff(api: Api, q: dict, body: Any) -> dict:
+    a, b = api.store.load_manifest(q["a"]), api.store.load_manifest(q["b"])
+    if not a or not b:
+        raise KeyError(q.get("a") if not a else q.get("b"))
+    out = {}
+    for section in ("config", "code", "hardware", "randomness", "data"):
+        fa, fb = flatten(a.get(section) or {}), flatten(b.get(section) or {})
+        out[section] = {k: [fa.get(k), fb.get(k)] for k in sorted(set(fa) | set(fb)) if fa.get(k) != fb.get(k) and k not in ("argv",)}
+    pa, pb = (a.get("env") or {}).get("packages", {}), (b.get("env") or {}).get("packages", {})
+    out["packages"] = {k: [pa.get(k), pb.get(k)] for k in sorted(set(pa) | set(pb)) if pa.get(k) != pb.get(k)}
+    out["python"] = [(a.get("env") or {}).get("python"), (b.get("env") or {}).get("python")]
+    return out
+
+
+@route("GET", "/api/lineage")
+def lineage(api: Api, q: dict, body: Any) -> dict:
+    runs = api.store.query_runs("parent IS NOT NULL OR rerun_of IS NOT NULL OR id IN (SELECT parent FROM runs WHERE parent IS NOT NULL) "
+                                "OR id IN (SELECT rerun_of FROM runs WHERE rerun_of IS NOT NULL)")
+    nodes = [_light(r) for r in runs]
+    edges = [{"from": r["parent"], "to": r["id"], "kind": "resume", "step": r.get("parent_step")} for r in runs if r.get("parent")]
+    edges += [{"from": r["rerun_of"], "to": r["id"], "kind": "rerun"} for r in runs if r.get("rerun_of")]
+    return {"nodes": nodes, "edges": edges}
+
+
+@route("GET", "/api/sweeps")
+def sweeps(api: Api, q: dict, body: Any) -> dict:
+    out = []
+    for s in api.store.list_sweeps():
+        with api.store.db() as con:
+            rows = con.execute("SELECT status, COUNT(*) c FROM runs WHERE sweep=? GROUP BY status", (s["id"],)).fetchall()
+        s["counts"] = {r["status"]: r["c"] for r in rows}
+        out.append(s)
+    return {"sweeps": out}
+
+
+@route("GET", "/api/sweeps/{sid}")
+def sweep_detail(api: Api, q: dict, body: Any, sid: str) -> dict:
+    from .sweep import report
+
+    sid = api.store.resolve_sweep(sid)
+    api.refresh_stale(api.store.query_runs("sweep=? AND status='running'", (sid,)))
+    return report(api.store, sid, top=int(q.get("top", 10)))
+
+
+@route("GET", "/api/sweeps/{sid}/curves")
+def sweep_curves(api: Api, q: dict, body: Any, sid: str) -> dict:
+    s = api.store.load_sweep(sid) or {}
+    key = q.get("key") or s.get("metric")
+    n = int(q.get("max_points", 120))
+    out = {}
+    for r in api.store.query_runs("sweep=?", (sid,), order="trial ASC"):
+        out[r["id"]] = {"status": r["status"], "trial": r.get("trial"), "points": lttb(api.metrics(r["id"]).get(key, []), n)}
+    return {"key": key, "trials": out}
+
+
+@route("GET", "/api/benchmarks")
+def benchmarks(api: Api, q: dict, body: Any) -> dict:
+    return {"benchmarks": list_benchmarks(api.store)}
+
+
+@route("GET", "/api/benchmarks/{bid}")
+def benchmark_detail(api: Api, q: dict, body: Any, bid: str) -> dict:
+    return bench_results(api.store, bid, include_trials=q.get("trials") in ("1", "true"))
+
+
+@route("GET", "/api/evals")
+def evals(api: Api, q: dict, body: Any) -> dict:
+    where, params = [], []
+    for col, key in (("run_id", "run"), ("benchmark", "benchmark"), ("device", "device")):
+        if q.get(key):
+            where.append(f"{col}=?")
+            params.append(q[key])
+    return {"evals": api.store.list_evals(" AND ".join(where), tuple(params))}
+
+
+@route("GET", "/api/profiles/{pid}")
+def get_profile(api: Api, q: dict, body: Any, pid: str) -> dict:
+    p = read_json(api.store.root / "profiles" / f"{pid}.json")
+    if p is None:
+        raise KeyError(pid)
+    return p
+
+
+@route("GET", "/api/devices")
+def devices(api: Api, q: dict, body: Any) -> dict:
+    out = []
+    for p in sorted((api.store.root / "devices").glob("*.json")):
+        d = read_json(p) or {}
+        with api.store.db() as con:
+            d["runs"] = con.execute("SELECT COUNT(*) FROM runs WHERE device=?", (d.get("id"),)).fetchone()[0]
+            d["evals"] = con.execute("SELECT COUNT(*) FROM evals WHERE device=?", (d.get("id"),)).fetchone()[0]
+        out.append(d)
+    return {"devices": out}
+
+
+@route("GET", "/api/devices/{did}")
+def device_detail(api: Api, q: dict, body: Any, did: str) -> dict:
+    d = read_json(api.store.root / "devices" / f"{did}.json")
+    if d is None:
+        raise KeyError(did)
+    profiles = [p for p in (read_json(f) for f in sorted((api.store.root / "profiles").glob("*.json"))) if p and p.get("device") == did]
+    by_cat: dict[str, float] = {}
+    by_cat_acc: dict[str, dict[str, float]] = {}
+    ops: dict[str, dict] = {}
+    roofline = []
+    for p in profiles:
+        acc = p.get("accelerator") or "cpu"
+        for c, s in (p.get("by_category") or {}).items():
+            by_cat[c] = by_cat.get(c, 0.0) + s / len(profiles)
+            by_cat_acc.setdefault(acc, {})[c] = by_cat_acc.setdefault(acc, {}).get(c, 0.0) + s
+        for o in p.get("ops", []):
+            agg = ops.setdefault(o["op"], {"op": o["op"], "category": o["category"], "share": 0.0, "profiles": 0, "bound": {}})
+            agg["share"] += o["share"] / len(profiles)
+            agg["profiles"] += 1
+            if o.get("bound"):
+                agg["bound"][o["bound"]] = agg["bound"].get(o["bound"], 0) + 1
+            if o.get("intensity") and o.get("achieved_gflops"):
+                roofline.append({"op": o["op"], "category": o["category"], "intensity": o["intensity"], "gflops": o["achieved_gflops"],
+                                 "accelerator": acc, "profile": p["id"], "share": o["share"]})
+    for acc, cats in by_cat_acc.items():
+        n = sum(1 for p in profiles if (p.get("accelerator") or "cpu") == acc) or 1
+        by_cat_acc[acc] = {c: v / n for c, v in sorted(cats.items(), key=lambda kv: -kv[1])}
+    evs = api.store.list_evals("device=?", (did,))
+    return {
+        "device": d,
+        "profiles": [{k: p.get(k) for k in ("id", "created", "run", "eval", "accelerator", "model", "total_us", "by_category", "input_shape")} for p in profiles],
+        "workload": {"by_category": dict(sorted(by_cat.items(), key=lambda kv: -kv[1])), "by_accelerator": by_cat_acc,
+                     "top_ops": sorted(ops.values(), key=lambda o: -o["share"])[:30], "roofline": roofline[:2000]},
+        "evals": evs,
+    }
+
+
+@route("POST", "/api/gc")
+def do_gc(api: Api, q: dict, body: Any) -> dict:
+    from .retention import gc
+
+    return gc(api.store, dry_run=bool((body or {}).get("dry_run")))
+
+
+@route("POST", "/api/reindex")
+def do_reindex(api: Api, q: dict, body: Any) -> dict:
+    api._metric_cache.clear()
+    return api.store.reindex()

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "systematic-experiments"
+version = "0.1.0"
+description = "Reproducible, shareable ML experiments: provenance, lineage, sweep knowledge and cross-device evaluation."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.24", "pyyaml>=6"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.2"]
+sweeps = ["optuna>=3.5"]
+onnx = ["onnx>=1.15", "onnxruntime>=1.17"]
+dev = ["pytest>=8"]
+all = ["torch>=2.2", "optuna>=3.5", "onnx>=1.15", "onnxruntime>=1.17"]
+
+[project.scripts]
+sx = "sx.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sx = ["webui/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,673 @@
+"""The Run: what ``sx.init()`` returns and what ``sx.log()`` writes to.
+
+Everything is recorded automatically at ``init``: code (commit + diff), environment,
+hardware, seeds, config and data fingerprints. ``log`` appends metrics; ``checkpoint``
+saves resumable state under a retention policy; ``finish`` (called automatically at
+exit, with the right status on exceptions) seals the manifest.
+"""
+
+from __future__ import annotations
+
+import atexit
+import io
+import json
+import math
+import os
+import pickle
+import random
+import signal
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Mapping
+
+from . import capture
+from .config import Config, apply_overrides, config_hash, env_overrides, group_key, normalize
+from .seeding import get_rng_state, seed_everything, set_rng_state
+from .store import Store, get_store, read_json, write_json
+
+TERMINAL = {"finished", "failed", "diverged", "oom", "killed", "crashed", "timeout"}
+
+_current: "Run | None" = None
+_context: dict | None = None  # set by in-process sweeps / promote
+_hooks_installed = False
+_lock = threading.RLock()
+
+
+class Diverged(RuntimeError):
+    """Raised (with ``stop_on_nan=True``) when a logged value becomes NaN/inf."""
+
+
+# ----------------------------------------------------------------------- output tee
+
+
+class _Tee(io.TextIOBase):
+    def __init__(self, stream: Any, file: Any):
+        self._stream, self._file = stream, file
+
+    def write(self, s: str) -> int:
+        try:
+            self._file.write(s)
+        except ValueError:
+            pass
+        return self._stream.write(s)
+
+    def flush(self) -> None:
+        try:
+            self._file.flush()
+        except ValueError:
+            pass
+        self._stream.flush()
+
+    def isatty(self) -> bool:
+        return self._stream.isatty()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return getattr(self._stream, "encoding", "utf-8")
+
+
+# ------------------------------------------------------------------------------ Run
+
+
+class Run:
+    def __init__(self, store: Store, manifest: dict, *, stop_on_nan: bool = False, capture_output: bool = True):
+        self.store = store
+        self.m = manifest
+        self.id: str = manifest["id"]
+        self.dir: Path = store.run_dir(self.id)
+        self._config = Config.wrap(manifest.get("config") or {})
+        self._stop_on_nan = stop_on_nan
+        self._metrics_path = self.dir / "metrics.jsonl"
+        self._buf: list[str] = []
+        self._last_flush = 0.0
+        self._last_manifest = 0.0
+        self._auto_step = 0
+        self._finished = False
+        self._lock = threading.RLock()
+        self._out_file = None
+        self._orig_streams = None
+        if capture_output and not os.environ.get("SX_OUTPUT_CAPTURED"):
+            self._out_file = open(self.dir / "output.log", "a", encoding="utf-8", buffering=1)
+            self._orig_streams = (sys.stdout, sys.stderr)
+            sys.stdout = _Tee(sys.stdout, self._out_file)  # type: ignore[assignment]
+            sys.stderr = _Tee(sys.stderr, self._out_file)  # type: ignore[assignment]
+
+    # ------------------------------------------------------------- properties
+    @property
+    def config(self) -> Config:
+        """The resolved config (your config + sweep/CLI overrides)."""
+        return self._config
+
+    @property
+    def seed(self) -> int:
+        return self.m["randomness"]["seed"]
+
+    @property
+    def name(self) -> str:
+        return self.m.get("name") or self.id
+
+    @property
+    def summary(self) -> dict:
+        return self.m["summary"]
+
+    @property
+    def parent(self) -> dict | None:
+        return self.m.get("parent")
+
+    def __repr__(self) -> str:
+        return f"<sx.Run {self.id} {self.m.get('status')}>"
+
+    # ---------------------------------------------------------------- logging
+    def log(self, data: Mapping[str, Any] | None = None, step: int | None = None, **kwargs: Any) -> None:
+        """Record metrics: ``sx.log({"train/loss": loss}, step=step)`` or ``sx.log(loss=l)``."""
+        values: dict[str, Any] = dict(data or {})
+        values.update(kwargs)
+        if step is None:
+            step = self._auto_step
+        step = int(step)
+        self._auto_step = step + 1
+        clean: dict[str, float] = {}
+        nan_keys = []
+        for k, v in values.items():
+            f = _to_float(v)
+            if f is None:
+                continue
+            clean[k] = f
+            if not math.isfinite(f):
+                nan_keys.append(k)
+        if not clean:
+            return
+        now = time.time()
+        with self._lock:
+            self._buf.append(json.dumps({"s": step, "t": round(now, 3), "m": clean}, allow_nan=True))
+            summ = self.m["summary"]
+            for k, f in clean.items():
+                e = summ.get(k)
+                if e is None:
+                    summ[k] = e = {"last": f, "min": f, "max": f, "step": step, "n": 0, "min_step": step, "max_step": step}
+                e["last"], e["step"] = f, step
+                e["n"] += 1
+                if math.isfinite(f):
+                    if not math.isfinite(e["min"]) or f < e["min"]:
+                        e["min"], e["min_step"] = f, step
+                    if not math.isfinite(e["max"]) or f > e["max"]:
+                        e["max"], e["max_step"] = f, step
+            self._update_best()
+            if nan_keys and self.m["outcome"].get("nan_step") is None:
+                self.m["outcome"]["nan_step"] = step
+                self.m["outcome"]["nan_keys"] = nan_keys
+            self._flush(now)
+        if nan_keys and self._stop_on_nan:
+            raise Diverged(f"non-finite value for {nan_keys} at step {step}")
+
+    def _update_best(self) -> None:
+        mon = self.m.get("monitor") or {}
+        key, mode = mon.get("metric"), mon.get("mode", "max")
+        e = self.m["summary"].get(key) if key else None
+        if not e or e["n"] == 0:
+            return
+        val = e["max"] if mode == "max" else e["min"]
+        st = e["max_step"] if mode == "max" else e["min_step"]
+        if val is not None and math.isfinite(val):
+            self.m["outcome"]["best"] = {"metric": key, "mode": mode, "value": val, "step": st}
+
+    def _flush(self, now: float | None = None, force: bool = False) -> None:
+        now = now or time.time()
+        with self._lock:
+            if self._buf and (force or now - self._last_flush > 1.0 or len(self._buf) > 500):
+                with open(self._metrics_path, "a", encoding="utf-8") as f:
+                    f.write("\n".join(self._buf) + "\n")
+                self._buf.clear()
+                self._last_flush = now
+            if force or now - self._last_manifest > 5.0:
+                self.m["heartbeat"] = now
+                self.store.save_manifest(self.m)
+                self._last_manifest = now
+
+    def note(self, text: str) -> None:
+        """Append a markdown note to this run's notes.md."""
+        with open(self.dir / "notes.md", "a", encoding="utf-8") as f:
+            f.write(text.rstrip() + "\n\n")
+
+    def tag(self, *tags: str) -> None:
+        for t in tags:
+            if t not in self.m["tags"]:
+                self.m["tags"].append(t)
+        self._flush(force=True)
+
+    def track_data(self, name: str, ref: str | os.PathLike, mode: str = "auto") -> dict:
+        """Fingerprint a dataset (path or ``hf://org/name@rev``) and attach it to the run."""
+        info = capture.hash_data(ref, self.store, mode)
+        self.m["data"][name] = info
+        self.m["group_key"] = group_key(self.m["config"], self.m.get("benchmark"), [d.get("hash") for d in self.m["data"].values()],
+                                        set(self.m.get("group_ignore") or []))
+        self._flush(force=True)
+        return info
+
+    def device(self, prefer: str | None = None) -> Any:
+        """Pick the best torch device (cuda > mps > cpu) and record it."""
+        import torch
+
+        if prefer:
+            dev = prefer
+        elif torch.cuda.is_available():
+            dev = "cuda"
+        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            dev = "mps"
+        else:
+            dev = "cpu"
+        self.m["hardware"]["accelerator"] = dev
+        self._flush(force=True)
+        return torch.device(dev)
+
+    # ------------------------------------------------------------ checkpoints
+    def checkpoint(self, step: int, model: Any = None, optimizer: Any = None, scheduler: Any = None, *, metric: float | None = None, **objects: Any) -> Path:
+        """Save resumable state (weights, optimizer, scheduler, RNG) at ``step``.
+
+        Retention is applied afterwards (keep last N, best, every k-th; never delete
+        a checkpoint another run was resumed from).
+        """
+        objs = {k: v for k, v in (("model", model), ("optimizer", optimizer), ("scheduler", scheduler)) if v is not None}
+        objs.update(objects)
+        state = {
+            "step": int(step),
+            "run": self.id,
+            "rng": get_rng_state(),
+            "objects": {k: (v.state_dict() if hasattr(v, "state_dict") else v) for k, v in objs.items()},
+            "config": dict(self.m["config"]),
+        }
+        ck_dir = self.dir / "ckpt"
+        ck_dir.mkdir(exist_ok=True)
+        path = ck_dir / f"step_{int(step):08d}.pt"
+        tmp = path.with_suffix(".tmp")
+        try:
+            import torch
+
+            torch.save(state, tmp)
+        except ImportError:
+            with open(tmp, "wb") as f:
+                pickle.dump(state, f)
+        os.replace(tmp, path)
+        if metric is None:
+            mon = (self.m.get("monitor") or {}).get("metric")
+            e = self.m["summary"].get(mon) if mon else None
+            metric = e["last"] if e else None
+        rec = {"step": int(step), "path": f"ckpt/{path.name}", "size": path.stat().st_size, "metric": metric, "kept": True, "created": time.time()}
+        with self._lock:
+            self.m["checkpoints"] = [c for c in self.m["checkpoints"] if c["step"] != int(step)] + [rec]
+            self.store.index_checkpoint(self.id, int(step), rec["path"], rec["size"], metric, True)
+            from .retention import apply_retention
+
+            apply_retention(self.store, self.m)
+            self._flush(force=True)
+        return path
+
+    def restore(self, model: Any = None, optimizer: Any = None, scheduler: Any = None, *, map_location: Any = None, strict: bool = True, **objects: Any) -> int:
+        """If this run continues another run, load its checkpoint into the given
+        objects and restore RNG state. Returns the step to continue from (0 for a
+        fresh run)."""
+        parent = self.m.get("parent")
+        if not parent:
+            return 0
+        path = self.store.run_dir(parent["run"]) / parent["checkpoint"]
+        state = load_checkpoint(path, map_location=map_location)
+        objs = {k: v for k, v in (("model", model), ("optimizer", optimizer), ("scheduler", scheduler)) if v is not None}
+        objs.update(objects)
+        for k, obj in objs.items():
+            if k not in state["objects"]:
+                continue
+            if hasattr(obj, "load_state_dict"):
+                if k == "model":
+                    obj.load_state_dict(state["objects"][k], strict=strict)
+                else:
+                    obj.load_state_dict(state["objects"][k])
+        if state.get("rng"):
+            try:
+                set_rng_state(state["rng"])
+            except Exception:  # noqa: BLE001 - RNG restore is best-effort across devices
+                pass
+        self._auto_step = state["step"] + 1
+        return state["step"] + 1
+
+    # ----------------------------------------------------------------- finish
+    def fail(self, reason: str = "failed", message: str | None = None) -> None:
+        """Mark the run as failed/diverged explicitly (e.g. on a custom check)."""
+        self.finish(status=reason, error={"type": reason, "message": message or reason})
+
+    def finish(self, status: str | None = None, error: dict | None = None) -> None:
+        global _current
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+            if status is None:
+                status = "finished"
+            self.m["status"] = status
+            self.m["ended"] = time.time()
+            self.m["duration_s"] = round(self.m["ended"] - self.m["created"], 3)
+            if error:
+                self.m["outcome"]["error"] = error
+            self._flush(force=True)
+            if self._orig_streams:
+                sys.stdout, sys.stderr = self._orig_streams
+                self._orig_streams = None
+            if self._out_file:
+                self._out_file.close()
+                self._out_file = None
+        with _lock:
+            if _current is self:
+                _current = None
+
+    def __enter__(self) -> "Run":
+        return self
+
+    def __exit__(self, et, ev, tb) -> bool:
+        if ev is None:
+            self.finish()
+        else:
+            self.finish(status=classify_exception(ev), error=_error_info(ev))
+        return False
+
+
+# -------------------------------------------------------------------- helpers
+
+
+def _to_float(v: Any) -> float | None:
+    if isinstance(v, bool):
+        return float(v)
+    if isinstance(v, (int, float)):
+        return float(v)
+    if hasattr(v, "item"):
+        try:
+            return float(v.item())
+        except (TypeError, ValueError, RuntimeError):
+            return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_exception(e: BaseException) -> str:
+    if isinstance(e, KeyboardInterrupt):
+        return "killed"
+    if isinstance(e, SystemExit):
+        return "finished" if e.code in (0, None) else "failed"
+    if isinstance(e, Diverged):
+        return "diverged"
+    name = type(e).__name__.lower()
+    msg = str(e).lower()
+    if "outofmemory" in name or "out of memory" in msg or isinstance(e, MemoryError):
+        return "oom"
+    return "failed"
+
+
+def _error_info(e: BaseException) -> dict:
+    return {
+        "type": type(e).__name__,
+        "message": str(e)[:2000],
+        "traceback": "".join(traceback.format_exception(type(e), e, e.__traceback__))[-8000:],
+    }
+
+
+def load_checkpoint(path: str | Path, map_location: Any = None) -> dict:
+    path = Path(path)
+    try:
+        import torch
+
+        return torch.load(path, map_location=map_location or "cpu", weights_only=False)
+    except ImportError:
+        with open(path, "rb") as f:
+            return pickle.load(f)
+
+
+def _install_hooks() -> None:
+    global _hooks_installed
+    if _hooks_installed:
+        return
+    _hooks_installed = True
+    prev_hook = sys.excepthook
+
+    def excepthook(et, ev, tb):  # type: ignore[no-untyped-def]
+        run = _current
+        if run is not None and not run._finished:
+            run.finish(status=classify_exception(ev), error=_error_info(ev))
+        prev_hook(et, ev, tb)
+
+    sys.excepthook = excepthook
+
+    def at_exit() -> None:
+        run = _current
+        if run is not None and not run._finished:
+            run.finish()
+
+    atexit.register(at_exit)
+
+    if threading.current_thread() is threading.main_thread():
+        try:
+            if signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, None):
+
+                def on_term(signum, frame):  # type: ignore[no-untyped-def]
+                    run = _current
+                    if run is not None and not run._finished:
+                        run.finish(status="killed", error={"type": "SIGTERM", "message": "terminated"})
+                    raise SystemExit(128 + signum)
+
+                signal.signal(signal.SIGTERM, on_term)
+        except (ValueError, OSError):  # pragma: no cover - not in main interpreter
+            pass
+
+
+def _parse_ref(ref: str, store: Store) -> tuple[str, int | None]:
+    if "@" in ref:
+        r, s = ref.split("@", 1)
+        return store.resolve_run(r), int(s)
+    return store.resolve_run(ref), None
+
+
+def resolve_checkpoint(store: Store, run_id: str, step: int | None) -> dict:
+    m = store.load_manifest(run_id) or {}
+    kept = [c for c in m.get("checkpoints", []) if (store.run_dir(run_id) / c["path"]).exists()]
+    if not kept:
+        raise FileNotFoundError(f"{run_id} has no checkpoints on disk")
+    if step is None:
+        return max(kept, key=lambda c: c["step"])
+    for c in kept:
+        if c["step"] == step:
+            return c
+    raise FileNotFoundError(f"{run_id} has no kept checkpoint at step {step}; available: {[c['step'] for c in kept]}")
+
+
+# ------------------------------------------------------------------------ init
+
+
+def init(
+    config: Any = None,
+    *,
+    name: str | None = None,
+    benchmark: str | None = None,
+    seed: int | None = None,
+    deterministic: bool = False,
+    tags: list[str] | None = None,
+    notes: str | None = None,
+    data: Mapping[str, Any] | str | None = None,
+    monitor: str | None = None,
+    mode: str | None = None,
+    resume: str | None = None,
+    keep_last: int = 2,
+    keep_every: int | None = None,
+    keep_best: bool = True,
+    stop_on_nan: bool = False,
+    capture_output: bool = True,
+    dir: str | Path | None = None,
+    kind: str | None = None,
+) -> Run:
+    """Start recording a run. This is the one line you add to a training script.
+
+    Everything else (git state, environment, hardware, seeds) is captured
+    automatically. Settings injected by ``sx run``/``sx sweep``/``sx resume`` via
+    environment variables take precedence over the arguments here.
+    """
+    global _current
+    with _lock:
+        if _current is not None and not _current._finished:
+            _current.finish()
+        store = get_store(dir)
+        ctx = dict(_context or {})
+        env = os.environ
+
+        # ------------------------------------------------ identity & context
+        run_id = ctx.get("run_id") or env.get("SX_RUN_ID")
+        pre = store.load_manifest(run_id) if run_id else None
+        if pre and pre.get("status") not in (None, "queued"):
+            pre, run_id = None, None  # stale env var from a parent process
+        if not run_id:
+            run_id = store.next_id("run")
+        sweep_id = ctx.get("sweep") or env.get("SX_SWEEP")
+        trial = ctx.get("trial", env.get("SX_TRIAL"))
+        kind = ctx.get("kind") or env.get("SX_KIND") or kind or ("trial" if sweep_id else "run")
+        benchmark = ctx.get("benchmark") or env.get("SX_BENCHMARK") or benchmark
+        resume = ctx.get("resume") or env.get("SX_RESUME") or resume
+        rerun_of = ctx.get("rerun_of") or env.get("SX_RERUN_OF")
+        extra_tags = ctx.get("tags") or json.loads(env.get("SX_TAGS", "[]"))
+        if env.get("SX_SEED") is not None:
+            seed = int(env["SX_SEED"])
+        if ctx.get("seed") is not None:
+            seed = int(ctx["seed"])
+
+        # ------------------------------------------------------------ config
+        cfg = normalize(config)
+        overrides = dict(env_overrides())
+        overrides.update(ctx.get("overrides") or {})
+        cfg = apply_overrides(cfg, overrides)
+        if seed is None:
+            for k in ("seed", "random_seed"):
+                if isinstance(cfg.get(k), int):
+                    seed = cfg[k]
+                    break
+        if seed is None:
+            seed = random.SystemRandom().randrange(0, 2**31 - 1)
+        if "seed" in cfg and cfg["seed"] != seed:
+            cfg["seed"] = seed
+
+        # ---------------------------------------------------------- monitor
+        bench = _load_benchmark(store, benchmark) if benchmark else None
+        sweep = store.load_sweep(sweep_id) if sweep_id else None
+        if monitor is None:
+            monitor = (sweep or {}).get("metric") or (bench or {}).get("metric")
+        if mode is None:
+            mode = (sweep or {}).get("mode") or (bench or {}).get("mode") or ("min" if monitor and "loss" in monitor else "max")
+
+        run_dir = store.run_dir(run_id)
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        # ----------------------------------------------------------- parent
+        parent = None
+        if resume:
+            pid_, pstep = _parse_ref(resume, store)
+            ck = resolve_checkpoint(store, pid_, pstep)
+            parent = {"run": pid_, "step": ck["step"], "checkpoint": ck["path"]}
+
+        hw = capture.detect_hardware()
+        dev = capture.register_device(store, hw)
+        randomness = seed_everything(seed, deterministic)
+        now = time.time()
+        m = dict(pre or {})
+        m.update(
+            {
+                "schema": 1,
+                "id": run_id,
+                "name": name or m.get("name"),
+                "kind": kind,
+                "status": "running",
+                "created": m.get("created") or now,
+                "started": now,
+                "ended": None,
+                "pid": os.getpid(),
+                "benchmark": benchmark,
+                "tags": sorted(set((tags or []) + list(extra_tags) + list(m.get("tags") or []))),
+                "sweep": {"id": sweep_id, "trial": int(trial) if trial is not None else None} if sweep_id else None,
+                "parent": parent,
+                "rerun_of": rerun_of,
+                "command": {
+                    "argv": list(sys.argv),
+                    "cwd": os.getcwd(),
+                    "python": sys.executable,
+                    "exec": [sys.executable, *sys.argv] if sys.argv and sys.argv[0] not in ("", "-c") else None,
+                    **{k: v for k, v in (m.get("command") or {}).items() if v},
+                },
+                "code": capture.capture_code(run_dir),
+                "env": capture.capture_env(run_dir, store.project_dir),
+                "data": {},
+                "config": cfg,
+                "config_hash": config_hash(cfg),
+                "randomness": randomness,
+                "hardware": {
+                    "device": hw["device"],
+                    "device_class": hw["device_class"],
+                    "host": hw["host"],
+                    "chip": hw.get("chip"),
+                    "os": hw.get("os"),
+                    "memory_gb": hw.get("memory_gb"),
+                    "gpu": dev.get("gpu"),
+                    "accelerators": capture.accelerators(),
+                    "accelerator": None,
+                },
+                "monitor": {"metric": monitor, "mode": mode} if monitor else None,
+                "retention": {"keep_last": keep_last, "keep_every": keep_every, "keep_best": keep_best},
+                "summary": {},
+                "outcome": {},
+                "checkpoints": [],
+            }
+        )
+        if isinstance(data, (str, os.PathLike)):
+            data = {"train": data}
+        for dname, ref in (data or {}).items():
+            m["data"][dname] = capture.hash_data(ref, store)
+        m["group_ignore"] = sorted((bench or {}).get("ignore_keys") or [])
+        m["group_key"] = group_key(cfg, benchmark, [d.get("hash") for d in m["data"].values()], set(m["group_ignore"]))
+        if notes:
+            (run_dir / "notes.md").write_text(notes.rstrip() + "\n", encoding="utf-8")
+        store.save_manifest(m)
+        run = Run(store, m, stop_on_nan=stop_on_nan, capture_output=capture_output)
+        _current = run
+        _install_hooks()
+        return run
+
+
+def _load_benchmark(store: Store, bid: str) -> dict | None:
+    from .benchmark import load_benchmark
+
+    try:
+        return load_benchmark(store, bid)
+    except FileNotFoundError:
+        return None
+
+
+def current() -> Run | None:
+    return _current
+
+
+def _require() -> Run:
+    if _current is None:
+        raise RuntimeError("no active run: call sx.init() first")
+    return _current
+
+
+def log(data: Mapping[str, Any] | None = None, step: int | None = None, **kwargs: Any) -> None:
+    _require().log(data, step, **kwargs)
+
+
+def checkpoint(step: int, model: Any = None, optimizer: Any = None, scheduler: Any = None, **kw: Any) -> Path:
+    return _require().checkpoint(step, model, optimizer, scheduler, **kw)
+
+
+def restore(model: Any = None, optimizer: Any = None, scheduler: Any = None, **kw: Any) -> int:
+    return _require().restore(model, optimizer, scheduler, **kw)
+
+
+def finish(status: str | None = None) -> None:
+    if _current is not None:
+        _current.finish(status)
+
+
+def device(prefer: str | None = None) -> Any:
+    return _require().device(prefer)
+
+
+def note(text: str) -> None:
+    _require().note(text)
+
+
+def create_queued_run(store: Store, *, kind: str = "run", sweep: str | None = None, trial: int | None = None,
+                      command: dict | None = None, config: dict | None = None, tags: list[str] | None = None,
+                      benchmark: str | None = None, name: str | None = None) -> dict:
+    """Pre-create a run record before launching a subprocess, so that a process
+    that dies before calling ``sx.init`` still leaves a (crashed) record behind."""
+    run_id = store.next_id("run")
+    store.run_dir(run_id).mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    m = {
+        "schema": 1, "id": run_id, "name": name, "kind": kind, "status": "queued", "created": now,
+        "benchmark": benchmark, "tags": tags or [], "sweep": {"id": sweep, "trial": trial} if sweep else None,
+        "command": command or {}, "config": config or {}, "summary": {}, "outcome": {}, "checkpoints": [],
+        "hardware": {}, "code": {}, "randomness": {},
+    }
+    store.save_manifest(m)
+    return m
+
+
+def mark_crashed(store: Store, run_id: str, status: str = "crashed", message: str | None = None) -> None:
+    m = store.load_manifest(run_id)
+    if not m or m.get("status") in TERMINAL:
+        return
+    m["status"] = status
+    m["ended"] = time.time()
+    m.setdefault("outcome", {})["error"] = {"type": status, "message": message or status}
+    store.save_manifest(m)

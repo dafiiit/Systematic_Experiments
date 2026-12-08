@@ -18,3 +18,14 @@ dist/
 
 # dotenv
 .env
+# sx
+.sx/
+examples/**/*.npz
+.pytest_cache/
+
+# web / desktop app build output
+node_modules/
+web/dist/
+src/sx/webui/
+app/src-tauri/target/
+app/src-tauri/gen/

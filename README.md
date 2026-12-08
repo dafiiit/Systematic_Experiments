@@ -2,7 +2,7 @@
 
 ## Beschreibung
 
-Kurze Projektbeschreibung.
+Reproducible, shareable ML experiments: run provenance and lineage, durable sweep knowledge per dataset, and cross-device evaluation of quality and speed. See the design doc: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Setup
 
