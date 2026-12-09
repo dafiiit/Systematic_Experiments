@@ -30,3 +30,4 @@ src/sx/webui/
 app/src-tauri/target/
 app/src-tauri/gen/
 .claude/launch.json
+*.tsbuildinfo
