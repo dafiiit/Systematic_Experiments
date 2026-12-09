@@ -144,9 +144,11 @@ def results(store: Store, bid: str, include_trials: bool = False) -> dict:
         ver = verify_group(rs, spec)
         prim = ver["platforms"].get(ver["primary"]) if ver["primary"] else None
         rep = max(rs, key=lambda r: r.get("created") or 0)
+        names = [r.get("name") for r in rs if r.get("name")]
+        label = max(set(names), key=names.count) if names else rep["id"]
         out.append({
             "group": gk,
-            "name": rep.get("name") or rep["id"],
+            "name": label,
             "config": rep.get("config"),
             "runs": [r["id"] for r in rs],
             "kinds": sorted({r.get("kind") or "run" for r in rs}),

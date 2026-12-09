@@ -595,10 +595,22 @@ def init(
         if notes:
             (run_dir / "notes.md").write_text(notes.rstrip() + "\n", encoding="utf-8")
         store.save_manifest(m)
+        _register_once(store)
         run = Run(store, m, stop_on_nan=stop_on_nan, capture_output=capture_output)
         _current = run
         _install_hooks()
         return run
+
+
+def _register_once(store: Store) -> None:
+    """Make the workspace known to the desktop app (cheap: only writes when new)."""
+    from .store import global_config, register_workspace
+
+    try:
+        if str(store.root) not in (global_config().get("workspaces") or [])[:1]:
+            register_workspace(store.root)
+    except OSError:
+        pass
 
 
 def _load_benchmark(store: Store, bid: str) -> dict | None:

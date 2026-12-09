@@ -303,7 +303,7 @@ def cmd_board(a: argparse.Namespace) -> None:
         print("\nPareto front (quality vs latency) per device:")
         for dev, pts in r["pareto"].items():
             front = sorted([p for p in pts if p["pareto"]], key=lambda p: p["latency_ms"])
-            print(f"  {dev}: " + ", ".join(f"{p['run']}[{p['runtime']}/{p['accelerator']}] {p['quality']:.4f} @ {p['latency_ms']:.2f} ms" for p in front))
+            print(f"  {dev}: " + ", ".join(f"{p['run']}[{p['runtime']}/{p['accelerator']}] {p['quality']:.4f} @ {p['latency_ms']:.3g} ms" for p in front))
 
 
 def cmd_device(a: argparse.Namespace) -> None:

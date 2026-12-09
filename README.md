@@ -1,21 +1,95 @@
-# Systematic_Experiments
+# Systematic Experiments (`sx`)
 
-## Beschreibung
+Reproducible, shareable ML experiments: every run records its code, environment, hardware, seed, config and data, so it can be re-run, continued or compared later. Sweeps keep every trial, failures included, as knowledge about a dataset. Evaluations measure quality **and** speed on real devices.
 
-Reproducible, shareable ML experiments: run provenance and lineage, durable sweep knowledge per dataset, and cross-device evaluation of quality and speed. See the design doc: [docs/DESIGN.md](docs/DESIGN.md).
+The design is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Setup
 
 ```bash
-python -m venv venv
-source venv/bin/activate  # oder .\venv\Scripts\activate auf Windows
-pip install -r requirements.txt
+python -m venv venv && source venv/bin/activate
+pip install -e ".[all,dev]"   # torch, optuna, onnx/onnxruntime, pytest
+sx init                        # creates .sx/ in this project, registers the device
 ```
 
-## Verwendung
+## Record a run: one line
 
-Kurzes Beispiel, wie man das Projekt nutzt.
+```python
+import sx
 
-## Lizenz
+run = sx.init(config=args, benchmark="my-task")      # git commit + diff, env, hardware, seed, config
+device = run.device()                                 # best of cuda / mps / cpu, recorded
+start = run.restore(model, optimizer)                 # 0, or the step to continue from (sx resume)
 
-MIT License
+for step in range(start, steps):
+    ...
+    sx.log({"train/loss": loss, "val/acc": acc}, step=step)
+    sx.checkpoint(step, model, optimizer)             # retention keeps last/best/pinned
+```
+
+Uncaught exceptions mark the run `failed`, `oom` or `diverged` (`sx.Diverged`, or `stop_on_nan=True`). Ctrl-C/SIGTERM marks it `killed`. Using TensorBoard already? Replace `from torch.utils.tensorboard import SummaryWriter` with `from sx import SummaryWriter`.
+
+## Command line
+
+| | |
+|---|---|
+| `sx run -- python train.py` | run any script as a recorded run (refuses uncommitted code unless `--allow-dirty`) |
+| `sx run --seeds 5 -- python train.py` | the same experiment over 5 seeds |
+| `sx resume run-0042 --step 8000 --set epochs=60` | continue from a checkpoint as a new child run (lineage) |
+| `sx rerun run-0042` | re-execute from the manifest; checks out the recorded commit + diff in a git worktree |
+| `sx sweep create sweep.yaml --run` | hyperparameter sweep (`random`, `grid`, `tpe` via Optuna; `--parallel`) |
+| `sx sweep report sweep-0001` | best configs, parameter importance, failure regions |
+| `sx promote run-0017 --seeds 5` | trial → candidate: re-run its exact config over several seeds |
+| `sx benchmark create my-task --metric val/acc --min-seeds 5 --epsilon 0.003` | define what "reproduced" means |
+| `sx board my-task` | leaderboard with mean ± std, L0–L2 level, Pareto front per device |
+| `sx device calibrate` | measure peak GFLOP/s and GB/s (for roofline analysis) |
+| `sx ls`, `sx show`, `sx diff a b` | inspect runs; `diff` shows config/code/env/hardware differences |
+| `sx gc` | apply checkpoint retention |
+| `sx ui` | web UI at http://127.0.0.1:8765 |
+| `sx app` | open the desktop app |
+
+## Reproducibility levels
+
+- **L0 recorded:** all inputs are captured (automatic).
+- **L1 re-runnable:** the experiment has been executed more than once (`sx rerun`, more seeds).
+- **L2 statistically reproducible:** at least `min_seeds` seeds on one platform, plus a second platform (another device, or another accelerator such as MPS vs. CPU) whose mean lies within the first platform's 95% CI + ε.
+
+Runs that differ only in seed or placement keys (`device`, `num_workers`, …) are repetitions of the same experiment. A benchmark can add keys via `ignore_keys`.
+
+## Evaluation and profiling
+
+```python
+rec = sx.evaluate(model, example_batch, quality=lambda predict: {"acc": accuracy(predict(x_val), y_val)},
+                  runtime="onnxruntime", device="cpu", batch_sizes=(1, 64), profile=True)
+```
+
+The same quality function runs on every runtime (`torch` on cpu/mps/cuda, `onnxruntime`). Each eval records latency p50/p95, throughput, peak memory, power and thermal state. Profiles record time per op, FLOPs, estimated bytes and roofline position. The Devices page aggregates them into a workload view.
+
+## Apps
+
+- **Web:** `sx ui` (or `sx serve --port 8765`).
+- **Desktop (macOS, Tauri):** the same UI. It talks to a Python sidecar (`python -m sx serve --stdio`) over stdin/stdout, so it opens no port.
+
+  ```bash
+  cd app && npm install
+  npm run tauri dev      # development (vite on localhost:5173)
+  npm run tauri build    # → app/src-tauri/target/release/bundle/macos/Systematic Experiments.app
+  ```
+
+  The app uses the Python interpreter recorded in `~/.sx/config.json` by `sx init` (override with `SX_PYTHON`) and opens the most recent workspace. Switch projects in Settings.
+
+## Example
+
+[`examples/spirals`](examples/spirals) trains a small MLP on a synthetic 3-class dataset and shows the full workflow: sweeps, seeds, resume, eval and profiling.
+
+## Layout
+
+```
+src/sx/          Python package (recording, store, sweeps, benchmarks, eval, API, CLI)
+app/             React UI (web + desktop) and the Tauri shell (app/src-tauri)
+.sx/             per-project data: runs/, sweeps/, benchmarks/, devices/, evals/, profiles/, artifacts/, sx.db (index)
+```
+
+## License
+
+MIT
