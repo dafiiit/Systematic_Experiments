@@ -213,6 +213,8 @@ def evaluate(
     warmup: int = 10,
     iters: int = 100,
     profile: bool = False,
+    energy: bool | str = "auto",
+    energy_seconds: float = 3.0,
     store: Store | None = None,
     notes: str | None = None,
 ) -> dict:
@@ -221,6 +223,8 @@ def evaluate(
     ``quality`` is either a dict of already computed metrics or a function that
     receives ``predict(x) -> y`` (running on the chosen runtime/device) and returns
     metrics — so the *same* quality code is used for every runtime.
+    ``energy`` ("auto" = if a power backend is set up, see :mod:`sx.energy`)
+    adds joules per inference at the first batch size.
     ``example_input`` is a single batch; latency is measured at each batch size
     by slicing/repeating it.
     """
@@ -259,6 +263,19 @@ def evaluate(
     speed["batch"] = batch_sizes[0]
     speed["throughput_per_s"] = max((v["throughput_per_s"] or 0) for v in speed["by_batch"].values())
 
+    energy_rec: dict = {"j_per_inference": None}
+    if energy:
+        from .energy import detect_backend, measure_energy, setup_hint
+
+        if detect_backend():
+            dev_sync = rt.device if runtime == "torch" else "cpu"
+            energy_rec = measure_energy(rt.call(_batch(example_input, batch_sizes[0])), lambda: _sync(dev_sync), seconds=energy_seconds)
+            energy_rec["batch"] = batch_sizes[0]
+        else:
+            energy_rec = {"j_per_inference": None, "backend": None, "note": setup_hint()}
+            if energy is True:
+                print(setup_hint())
+
     eid = store.next_id("eval")
     rec = {
         "id": eid,
@@ -276,7 +293,7 @@ def evaluate(
         "quality": q,
         "speed": speed,
         "memory": {"peak_mb": _peak_memory_mb(device), "artifact_mb": _model_info(model).get("size_mb")},
-        "energy": {"j_per_inference": None, "note": "energy measurement requires powermetrics (sudo); not captured"},
+        "energy": energy_rec,
         "notes": notes,
     }
     if profile and runtime == "torch":

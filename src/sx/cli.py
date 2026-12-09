@@ -310,6 +310,14 @@ def cmd_device(a: argparse.Namespace) -> None:
     from .capture import detect_hardware, register_device
 
     store = _store()
+    if a.device_cmd == "power":
+        from .energy import read_power
+
+        r = read_power()
+        if r.get("watts_mean") is None:
+            raise SystemExit(r.get("note"))
+        print(f"backend {r['backend']}: SoC power {r['watts_mean']:.2f} W (min {r['watts_min']:.2f}, max {r['watts_max']:.2f}, {r['samples']} samples)")
+        return
     if a.device_cmd == "calibrate":
         from .evaluation import calibrate
 
@@ -467,7 +475,7 @@ def main(argv: list[str] | None = None) -> None:
     s.set_defaults(fn=cmd_board)
 
     s = sub.add_parser("device", help="this device's profile")
-    s.add_argument("device_cmd", nargs="?", choices=["show", "calibrate"], default="show")
+    s.add_argument("device_cmd", nargs="?", choices=["show", "calibrate", "power"], default="show")
     s.set_defaults(fn=cmd_device)
 
     s = sub.add_parser("gc", help="apply checkpoint retention")

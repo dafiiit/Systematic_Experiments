@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useApi } from "../api";
 import { base, Chart, PALETTE, theme } from "../components/Chart";
-import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading } from "../components/ui";
+import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Seg } from "../components/ui";
 import { fmtNum, shortParams } from "../fmt";
 
 export default function BenchmarkDetail() {
@@ -10,6 +10,7 @@ export default function BenchmarkDetail() {
   const [trials, setTrials] = useState(false);
   const { data, error } = useApi<any>(`/api/benchmarks/${id}${trials ? "?trials=1" : ""}`, 8000);
   const nav = useNavigate();
+  const [axis, setAxis] = useState<"latency" | "energy">("latency");
   if (error) return <div className="page"><ErrorBox error={error} /></div>;
   if (!data) return <Loading />;
   const b = data.benchmark;
@@ -76,7 +77,10 @@ export default function BenchmarkDetail() {
       </div>
 
       <div className="panel">
-        <h2>Quality vs. speed per device</h2>
+        <div className="panel-head">
+          <h2>Quality vs. {axis === "latency" ? "speed" : "energy"} per device</h2>
+          <Seg options={[{ id: "latency", label: "Latency" }, { id: "energy", label: "Energy" }]} value={axis} onChange={setAxis} />
+        </div>
         {devices.length === 0 ? (
           <Empty>
             No evaluations yet. Measure trained models with <code>sx.evaluate(model, example_input, quality=fn, runtime="torch"|"onnxruntime")</code>.
@@ -86,7 +90,7 @@ export default function BenchmarkDetail() {
             {devices.map((d) => (
               <div key={d}>
                 <div className="chart-title">{d}<span>Pareto front highlighted</span></div>
-                <Pareto points={data.pareto[d]} mode={b.mode} metric={b.metric} />
+                <Pareto points={data.pareto[d]} mode={b.mode} metric={b.metric} axis={axis} />
               </div>
             ))}
           </div>
@@ -96,14 +100,27 @@ export default function BenchmarkDetail() {
   );
 }
 
-function Pareto({ points, mode, metric }: { points: any[]; mode: string; metric: string }) {
+function paretoFront(pts: any[], cost: (p: any) => number, mode: string): Set<any> {
+  const better = (a: number, b: number) => (mode === "max" ? a >= b : a <= b);
+  const strictly = (a: number, b: number) => (mode === "max" ? a > b : a < b);
+  return new Set(
+    pts.filter(
+      (p) => !pts.some((o) => o !== p && better(o.quality, p.quality) && cost(o) <= cost(p) && (strictly(o.quality, p.quality) || cost(o) < cost(p))),
+    ),
+  );
+}
+
+function Pareto({ points: all, mode, metric, axis }: { points: any[]; mode: string; metric: string; axis: "latency" | "energy" }) {
   const nav = useNavigate();
+  const cost = (p: any) => (axis === "latency" ? p.latency_ms : p.energy_j * 1000);
+  const points = all.filter((p) => cost(p) != null && Number.isFinite(cost(p)) && cost(p) > 0);
   const option = useMemo(() => {
     const b = base();
     const t = theme();
+    const front = paretoFront(points, cost, mode);
     const groups: Record<string, any[]> = {};
     for (const p of points) (groups[`${p.runtime}/${p.accelerator}`] ??= []).push(p);
-    const front = points.filter((p) => p.pareto).sort((a, b) => a.latency_ms - b.latency_ms);
+    const line = [...front].sort((a, b) => cost(a) - cost(b));
     return {
       ...b,
       legend: { top: 0, textStyle: { color: t.text2, fontSize: 11 } },
@@ -114,21 +131,23 @@ function Pareto({ points, mode, metric }: { points: any[]; mode: string; metric:
         formatter: (p: any) => {
           const d = p.data.p;
           if (!d) return "";
-          return `<b>${d.run}</b> ${d.runtime}/${d.accelerator}<br/>${metric}: ${fmtNum(d.quality)}<br/>p50 latency: ${fmtNum(d.latency_ms, 3)} ms${d.memory_mb ? `<br/>peak mem: ${fmtNum(d.memory_mb, 3)} MB` : ""}${d.params ? `<br/>params: ${d.params.toLocaleString()}` : ""}`;
+          return `<b>${d.run}</b> ${d.runtime}/${d.accelerator}<br/>${metric}: ${fmtNum(d.quality)}<br/>p50 latency: ${fmtNum(d.latency_ms, 3)} ms${d.energy_j != null ? `<br/>energy: ${fmtNum(d.energy_j * 1000, 3)} mJ / inference` : ""}${d.memory_mb ? `<br/>peak mem: ${fmtNum(d.memory_mb, 3)} MB` : ""}${d.params ? `<br/>params: ${d.params.toLocaleString()}` : ""}`;
         },
       },
-      xAxis: { ...(b.xAxis as any), type: "log", name: "latency p50 (ms, log)", nameLocation: "middle", nameGap: 24, splitLine: { show: true, lineStyle: { color: t.border, type: "dashed" } } },
+      xAxis: { ...(b.xAxis as any), type: "log", name: axis === "latency" ? "latency p50 (ms, log)" : "energy per inference (mJ, log)", nameLocation: "middle", nameGap: 24, splitLine: { show: true, lineStyle: { color: t.border, type: "dashed" } } },
       yAxis: { ...(b.yAxis as any), name: `${metric} ${mode === "max" ? "↑" : "↓"}` },
       series: [
         ...Object.entries(groups).map(([k, pts], i) => ({
-          name: k, type: "scatter", symbolSize: (_v: any, p: any) => (p.data.p.pareto ? 12 : 8),
+          name: k, type: "scatter", symbolSize: (_v: any, p: any) => (front.has(p.data.p) ? 12 : 8),
           itemStyle: { color: PALETTE[i % PALETTE.length], opacity: 0.85 },
-          data: pts.map((p) => ({ value: [p.latency_ms, p.quality], p })),
+          data: pts.map((p) => ({ value: [cost(p), p.quality], p })),
         })),
-        { name: "Pareto front", type: "line", step: mode === "max" ? "start" : "end", data: front.map((p) => [p.latency_ms, p.quality]), showSymbol: false, lineStyle: { color: t.text3, type: "dashed", width: 1 }, silent: true, z: 0 },
+        { name: "Pareto front", type: "line", step: mode === "max" ? "start" : "end", data: line.map((p) => [cost(p), p.quality]), showSymbol: false, lineStyle: { color: t.text3, type: "dashed", width: 1 }, silent: true, z: 0 },
       ],
     } as any;
-  }, [points, mode, metric]);
+  }, [points, mode, metric, axis]);
+  if (!points.length) {
+    return <Empty>{axis === "energy" ? <>No energy measurements yet. Set up a power backend once (<code>brew install macmon</code>), then <code>sx device power</code> to check.</> : "No latency measurements."}</Empty>;
+  }
   return <Chart option={option} height={300} onClick={(p: any) => p?.data?.p?.run && nav(`/runs/${p.data.p.run}`)} />;
 }
-

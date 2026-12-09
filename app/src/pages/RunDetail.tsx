@@ -327,6 +327,20 @@ export function EvalsTable({ evals }: { evals: any[] }) {
           { key: "p95", label: "p95 ms", num: true, render: (e: any) => fmtNum(e.speed?.latency_ms_p95, 3) },
           { key: "thr", label: "Throughput/s", num: true, render: (e: any) => fmtNum(e.speed?.throughput_per_s, 4) },
           { key: "mem", label: "Peak MB", num: true, render: (e: any) => fmtNum(e.memory?.peak_mb, 4) },
+          {
+            key: "energy",
+            label: "mJ / inf.",
+            num: true,
+            sort: (e: any) => e.energy?.j_per_inference,
+            render: (e: any) =>
+              e.energy?.j_per_inference != null ? (
+                <span title={`${fmtNum(e.energy.avg_power_w, 3)} W under load, ${fmtNum(e.energy.idle_power_w, 3)} W idle (${e.energy.backend}); total incl. idle ${fmtNum(e.energy.j_per_inference_total * 1000, 3)} mJ`}>
+                  {fmtNum(e.energy.j_per_inference * 1000, 3)}
+                </span>
+              ) : (
+                <span className="muted" title={e.energy?.note ?? ""}>–</span>
+              ),
+          },
           { key: "cond", label: "Conditions", render: (e: any) => <span className="muted small">{e.conditions?.start?.power ?? ""} {e.conditions?.start?.thermal ?? ""}</span> },
           { key: "prof", label: "Profile", render: (e: any) => (e.profile ? <Link to={`/devices/${e.device}?profile=${e.profile}`}>{e.profile}</Link> : "") },
         ]}

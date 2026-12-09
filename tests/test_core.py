@@ -209,3 +209,23 @@ def test_stdio_server(ws, tmp_path):
     p.stdin.close()
     p.wait(timeout=10)
     assert resp["id"] == 7 and resp["data"]["runs"][0]["id"] == run.id
+
+
+def test_energy_parsers_and_fallback(monkeypatch):
+    from sx import energy
+
+    assert energy._parse_macmon('{"cpu_power": 1.5, "gpu_power": 0.5, "ane_power": 0.0, "all_power": 2.1}') == 2.1
+    assert energy._parse_macmon('{"cpu_power": 1.5, "gpu_power": 0.5}') == 2.0
+    assert energy._parse_macmon("garbage") is None
+    p = energy._PMParser()
+    assert p.feed("CPU Power: 1200 mW") is None
+    assert p.feed("Combined Power (CPU + GPU + ANE): 1850 mW") == 1.85
+    p2 = energy._PMParser()
+    p2.feed("CPU Power: 1000 mW"); p2.feed("GPU Power: 500 mW")
+    assert p2.feed("*** Sampled system activity (x) (100.0ms elapsed) ***") == 1.5
+
+    monkeypatch.setenv("SX_POWER", "off")
+    assert energy.detect_backend(refresh=True) is None
+    r = energy.measure_energy(lambda: None)
+    assert r["j_per_inference"] is None and "macmon" in r["note"]
+    energy.detect_backend(refresh=True)
