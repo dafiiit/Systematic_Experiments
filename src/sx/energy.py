@@ -173,9 +173,11 @@ class PowerSampler:
 
 
 def measure_energy(fn: Callable[[], Any], sync: Callable[[], None] | None = None, *, seconds: float = 3.0,
-                   idle_seconds: float = 1.0, interval_ms: int = 100, backend: str | None = None) -> dict:
+                   idle_seconds: float = 1.0, interval_ms: int = 100, backend: str | None = None,
+                   items_per_call: int = 1) -> dict:
     """Run ``fn`` repeatedly for ``seconds`` while sampling SoC power; returns joules
-    per call (baseline-subtracted and total)."""
+    per inference = per sample (a call processes ``items_per_call`` samples),
+    baseline-subtracted and total."""
     backend = backend or detect_backend()
     if not backend:
         return {"j_per_inference": None, "backend": None, "note": setup_hint()}
@@ -205,13 +207,15 @@ def measure_energy(fn: Callable[[], Any], sync: Callable[[], None] | None = None
     if p_load is None:
         return {"j_per_inference": None, "backend": backend, "note": "no power samples during the load window"}
     dt = t1 - t0
+    items = n * max(1, items_per_call)
     dyn = max(0.0, p_load - (p_idle or 0.0))
     return {
-        "j_per_inference": dyn * dt / n,
-        "j_per_inference_total": p_load * dt / n,
+        "j_per_inference": dyn * dt / items,
+        "j_per_inference_total": p_load * dt / items,
         "avg_power_w": p_load,
         "idle_power_w": p_idle,
-        "inferences": n,
+        "calls": n,
+        "inferences": items,
         "seconds": dt,
         "samples": len(ps.samples),
         "backend": backend,

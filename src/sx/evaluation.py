@@ -269,7 +269,7 @@ def evaluate(
 
         if detect_backend():
             dev_sync = rt.device if runtime == "torch" else "cpu"
-            energy_rec = measure_energy(rt.call(_batch(example_input, batch_sizes[0])), lambda: _sync(dev_sync), seconds=energy_seconds)
+            energy_rec = measure_energy(rt.call(_batch(example_input, batch_sizes[0])), lambda: _sync(dev_sync), seconds=energy_seconds, items_per_call=batch_sizes[0])
             energy_rec["batch"] = batch_sizes[0]
         else:
             energy_rec = {"j_per_inference": None, "backend": None, "note": setup_hint()}
