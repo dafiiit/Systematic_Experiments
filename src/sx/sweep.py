@@ -32,6 +32,12 @@ def parse_space(space: dict) -> dict[str, dict]:
         layers: {type: int, low: 1, high: 4}
         opt: {type: choice, values: [adam, sgd]}     # or simply: opt: [adam, sgd]
         epochs: 10                                    # fixed
+        arch: {type: arch, init: <genome or list>, max_params: 5e6, in: [1, 96, 96], out: 30}
+        momentum: {type: float, low: 0.8, high: 0.99, when: {opt: sgd}}   # conditional
+
+    ``arch`` is a network genome (sx.arch): proposers mutate and search it like
+    any other parameter. ``when`` makes a parameter active only if the named
+    parameters take the given value(s); inactive parameters are set to None.
     """
     out = {}
     for k, v in flatten_space(space).items():
@@ -51,11 +57,40 @@ def parse_space(space: dict) -> dict[str, dict]:
                 out[k] = {"type": "choice", "values": list(v["values"])}
             elif t == "fixed":
                 out[k] = {"type": "fixed", "value": v["value"]}
+            elif t == "arch":
+                out[k] = {"type": "arch", **{x: v[x] for x in ("init", "max_params", "in", "out", "types") if x in v}}
+                out[k].setdefault("in", [1, 96, 96])
+                out[k].setdefault("out", 1)
             else:
                 raise ValueError(f"unknown parameter type for {k}: {t}")
         else:
             out[k] = {"type": "fixed", "value": v}
+        if isinstance(v, dict) and v.get("when"):
+            out[k]["when"] = {c: (w if isinstance(w, list) else [w]) for c, w in v["when"].items()}
     return out
+
+
+def apply_conditions(space: dict, params: dict) -> dict:
+    """Set parameters whose ``when`` condition does not hold to None (inactive)."""
+    out = dict(params)
+    for _ in range(3):  # conditions may chain
+        for k, p in space.items():
+            w = p.get("when")
+            if w and any(out.get(c) not in vals for c, vals in w.items()):
+                out[k] = None
+    return out
+
+
+def _config_value(config: dict, key: str) -> Any:
+    """Raw (unflattened) value of a dotted key: arch genomes stay whole dicts."""
+    if key in config:
+        return config[key]
+    cur: Any = config
+    for part in key.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
 
 
 def flatten_space(space: dict, prefix: str = "") -> dict:
@@ -75,6 +110,9 @@ def _grid_values(p: dict) -> list:
         return [p["value"]]
     if t == "choice":
         return p["values"]
+    if t == "arch":
+        init = p.get("init")
+        return list(init) if isinstance(init, list) else [init]
     if t == "int":
         return list(range(p["low"], p["high"] + 1, p.get("step", 1)))
     if "values" in p:
@@ -90,6 +128,16 @@ def _sample(p: dict, rng: random.Random) -> Any:
     t = p["type"]
     if t == "fixed":
         return p["value"]
+    if t == "arch":  # random architecture: a few random edits of a start genome, or a fresh random one
+        from . import arch
+
+        if p.get("init") and rng.random() < 0.5:
+            g = arch.initial(p, rng)
+            for _ in range(rng.randint(1, 3)):
+                m = arch.random_mutation(g, rng, p.get("max_params"))
+                g = m[0] if m else g
+            return g
+        return arch.random_genome(rng, arch.spec_of(p))
     if t == "choice":
         return rng.choice(p["values"])
     if t == "int":
@@ -166,7 +214,8 @@ def sweep_trials(store: Store, sweep_id: str) -> list[dict]:
             v = e.get("max") if mode == "max" else e.get("min")
             obj = v if v is not None and math.isfinite(v) else None
         flat = flatten(r.get("config") or {})
-        r["params"] = {k: flat.get(k) for k in (sweep.get("space") or {})}
+        sp = sweep.get("space") or {}
+        r["params"] = {k: (_config_value(r.get("config") or {}, k) if sp[k].get("type") == "arch" else flat.get(k)) for k in sp}
         r["objective"] = obj
         r["final"] = e.get("last") if e else None
         out.append(r)
@@ -224,6 +273,7 @@ class _Suggester:
             for k, p in self.space.items():
                 if p["type"] == "fixed":
                     params[k] = p["value"]
+            params = apply_conditions(self.space, params)
             self.info[n] = info
             return params
 

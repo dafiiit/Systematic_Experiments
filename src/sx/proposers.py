@@ -86,17 +86,36 @@ class Encoder:
         self.space = {k: p for k, p in space.items() if p["type"] != "fixed"}
         self.slices: dict[str, tuple[int, int]] = {}
         i = 0
+        self.arch_keys = [k for k, p in self.space.items() if p["type"] == "arch"]
         for k, p in self.space.items():
-            w = len(p["values"]) if p["type"] == "choice" else 1
+            if p["type"] == "arch":
+                from .arch import FEATURE_NAMES
+
+                w = len(FEATURE_NAMES)
+            else:
+                w = len(p["values"]) if p["type"] == "choice" else 1
             self.slices[k] = (i, i + w)
             i += w
         self.dim = i
 
-    def encode(self, params: dict) -> list[float] | None:
+    def encode(self, params: dict, only: str | None = None) -> list[float] | None:
         out = [0.0] * self.dim
         for k, p in self.space.items():
+            if only is not None and k != only:
+                continue
             v = params.get(k)
             a, b = self.slices[k]
+            if p["type"] == "arch":
+                if not isinstance(v, dict) or not v.get("blocks"):
+                    return None
+                from .arch import features
+
+                out[a:b] = features(v)
+                continue
+            if v is None and p.get("when"):  # inactive conditional parameter: neutral position
+                if p["type"] != "choice":
+                    out[a] = 0.5
+                continue
             if p["type"] == "choice":
                 if v not in p["values"]:
                     return None
@@ -115,6 +134,8 @@ class Encoder:
         params = {}
         for k, p in self.space.items():
             a, b = self.slices[k]
+            if p["type"] == "arch":
+                continue  # genomes are not decoded from features; candidates carry them
             if p["type"] == "choice":
                 seg = list(x[a:b])
                 params[k] = p["values"][seg.index(max(seg))]
@@ -133,13 +154,26 @@ class Encoder:
         return params
 
     def snap(self, x: list[float]) -> list[float]:
-        return self.encode(self.decode(x)) or x
+        if not self.arch_keys:
+            return self.encode(self.decode(x)) or x
+        d = self.decode(x)
+        out = list(x)
+        for k, p in self.space.items():
+            if p["type"] == "arch":
+                continue
+            a, b = self.slices[k]
+            out[a:b] = (self.encode({k: d[k]} | {o: None for o in self.space if o != k}, only=k) or x)[a:b]
+        return out
 
     def names(self) -> list[str]:
         out = []
         for k, p in self.space.items():
             if p["type"] == "choice":
                 out += [f"{k}={v}" for v in p["values"]]
+            elif p["type"] == "arch":
+                from .arch import FEATURE_NAMES
+
+                out += [f"{k}.{n}" for n in FEATURE_NAMES]
             else:
                 out.append(k)
         return out
@@ -170,6 +204,8 @@ def propose_tpe(ctx: Context) -> tuple[dict, dict]:
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     dists = {}
     for k, p in ctx.free.items():
+        if p["type"] == "arch":
+            continue  # TPE has no genome distribution: arch is mutated from the best trial below
         if p["type"] == "float":
             dists[k] = D.FloatDistribution(p["low"], p["high"], log=p["log"])
         elif p["type"] == "int":
@@ -192,7 +228,23 @@ def propose_tpe(ctx: Context) -> tuple[dict, dict]:
         study.add_trial(optuna.trial.create_trial(params=params, distributions=dists, value=h.get("objective"), state=state))
         used += 1
     tr = study.ask(dists)
-    return dict(tr.params), {"method": "tpe", "history": used, "explanation": f"TPE density ratio over {used} trials"}
+    params = dict(tr.params)
+    info = {"method": "tpe", "history": used, "explanation": f"TPE density ratio over {used} trials"}
+    for k, p in ctx.free.items():
+        if p["type"] != "arch":
+            continue
+        from . import arch
+        from .sweep import _sample
+
+        best = ctx.best()
+        g = best["params"].get(k) if best else None
+        if isinstance(g, dict) and len(ctx.good) >= ctx.n_init:
+            m = arch.random_mutation(g, ctx.rng, p.get("max_params"))
+            params[k] = m[0] if m else g
+            info.setdefault("changes", []).append(f"{k}: {m[1] if m else 'unchanged'} (mutation of {best['id']})")
+        else:
+            params[k] = _sample(p, ctx.rng)
+    return params, info
 
 
 # ------------------------------------------------------------- Gaussian process
@@ -304,7 +356,39 @@ def _gp_data(ctx: Context, enc: Encoder) -> tuple[Any, Any, Callable, Callable]:
     return np.array(X, dtype=float), np.array(y, dtype=float), fwd, inv
 
 
-def _candidates(ctx: Context, enc: Encoder, X: Any, y: Any, n_random: int = 2000, n_local: int = 400) -> Any:
+def _arch_pool(ctx: Context, key: str, n: int = 160) -> list[dict]:
+    """Candidate genomes for an arch parameter: edits suggested by the best trial's
+    findings, random mutations of the best trials, and fresh random genomes."""
+    from . import arch
+
+    p = ctx.space[key]
+    budget = p.get("max_params")
+    good = sorted(ctx.good, key=lambda h: h["objective"], reverse=ctx.mode == "max")
+    parents = [h for h in good if isinstance(h["params"].get(key), dict)][:5]
+    pool: list[dict] = []
+    if parents:
+        fd = _findings(ctx.store, parents[0]["id"])
+        g = parents[0]["params"][key]
+        for g2, _ in arch.edits_from_findings(g, fd.get("findings") or []):
+            g2 = arch.fit_budget(g2, budget) if budget else g2
+            if g2:
+                pool.append(g2)
+    for j, h in enumerate(parents):
+        g0 = h["params"][key]
+        for _ in range(max(4, n // (2 * (j + 1)) // max(1, len(parents)))):
+            g = g0
+            for _ in range(ctx.rng.choice([1, 1, 2, 3])):
+                m = arch.random_mutation(g, ctx.rng, budget)
+                g = m[0] if m else g
+            if g != g0:
+                pool.append(g)
+    while len(pool) < n:
+        pool.append(arch.random_genome(ctx.rng, arch.spec_of(p)) if ctx.rng.random() < 0.5 or not p.get("init") else arch.initial(p, ctx.rng))
+    return pool
+
+
+def _candidates(ctx: Context, enc: Encoder, X: Any, y: Any, n_random: int = 2000, n_local: int = 400) -> tuple[Any, list[dict]]:
+    """Candidate points (rows of C) and, per row, the genomes of any arch parameters."""
     np = _np()
     r = np.random.default_rng(ctx.rng.randrange(2**31))
     C = [enc.snap(list(r.uniform(0, 1, enc.dim))) for _ in range(n_random)]
@@ -314,12 +398,26 @@ def _candidates(ctx: Context, enc: Encoder, X: Any, y: Any, n_random: int = 2000
             for s in (0.05, 0.15):
                 for _ in range(n_local // 10):
                     C.append(enc.snap(list(np.clip(X[i] + r.normal(0, s, enc.dim), 0, 1))))
+    G: list[dict] = [{} for _ in C]
+    if enc.arch_keys:
+        from .arch import features
+
+        pools = {k: _arch_pool(ctx, k) for k in enc.arch_keys}
+        feats = {k: [features(g) for g in pools[k]] for k in enc.arch_keys}
+        for j in range(len(C)):
+            for k in enc.arch_keys:
+                q = int(r.integers(len(pools[k])))
+                a, b = enc.slices[k]
+                C[j][a:b] = feats[k][q]
+                G[j][k] = pools[k][q]
     C = np.array(C, dtype=float)
     if len(X):
         # drop points that were already evaluated
         dmin = np.sqrt(((C[:, None, :] - X[None, :, :]) ** 2).sum(-1)).min(1)
-        C = C[dmin > 1e-6] if (dmin > 1e-6).any() else C
-    return C
+        keep = dmin > 1e-6
+        if keep.any():
+            C, G = C[keep], [g for g, k in zip(G, keep) if k]
+    return C, G
 
 
 def _relevance(gp: GP, enc: Encoder) -> dict:
@@ -337,10 +435,11 @@ def _gp_propose(ctx: Context, method: str) -> tuple[dict, dict]:
         return p, {"method": method, "explanation": f"initial design: random until {max(2, ctx.n_init)} successful trials"}
     X, y, fwd, inv = _gp_data(ctx, enc)
     gp = GP(X, y, ctx.rng)
-    C = _candidates(ctx, enc, X, gp.y)
+    C, G = _candidates(ctx, enc, X, gp.y)
     best_z = float(gp.y.max())
     if method == "thompson":
-        C = C[np.random.default_rng(ctx.rng.randrange(2**31)).permutation(len(C))[:1200]]
+        perm = np.random.default_rng(ctx.rng.randrange(2**31)).permutation(len(C))[:1200]
+        C, G = C[perm], [G[j] for j in perm]
         mu, cov = gp.predict(C, full_cov=True)
         w, V = np.linalg.eigh((cov + cov.T) / 2)
         f = mu + V @ (np.sqrt(np.maximum(w, 0)) * np.random.default_rng(ctx.rng.randrange(2**31)).normal(size=len(w)))
@@ -365,7 +464,7 @@ def _gp_propose(ctx: Context, method: str) -> tuple[dict, dict]:
         i = int(np.argmax(a))
         mu_i, var_i = mu[i : i + 1], var[i : i + 1]
         acq = float(a[i])
-    params = enc.decode(list(C[i]))
+    params = {**enc.decode(list(C[i])), **G[i]}
     z_mu, z_sd = float(mu_i[0]), float(math.sqrt(max(var_i[0], 0)))
     lo, hi = sorted((inv(gp.to_obj(z_mu - z_sd)), inv(gp.to_obj(z_mu + z_sd))))
     info = {
@@ -380,6 +479,10 @@ def _gp_propose(ctx: Context, method: str) -> tuple[dict, dict]:
         "relevance": _relevance(gp, enc),
         "explanation": why,
     }
+    for k in enc.arch_keys:
+        from .arch import describe
+
+        info.setdefault("changes", []).append(f"{k}: {describe(params[k])}")
     return params, info
 
 
@@ -440,6 +543,28 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
     fd = _findings(ctx.store, best["id"])
     fs = fd.get("findings") or []
     used: list[str] = []
+    # --- architecture genomes: the findings become structural edits (widen, add norm, deepen …)
+    for k, p in ctx.free.items():
+        if p["type"] != "arch" or not isinstance(params.get(k), dict):
+            continue
+        from . import arch
+
+        steps = arch.edits_from_findings(params[k], fs)
+        g = steps[-1][0] if steps else params[k]
+        for _, why in steps:
+            changes.append(f"{k}: {why}")
+        if not steps or g in [h["params"].get(k) for h in ctx.history]:
+            m = arch.random_mutation(g, ctx.rng, p.get("max_params"))
+            if m:
+                g = m[0]
+                changes.append(f"{k}: {m[1]} (exploring: {'no structural finding' if not steps else 'edits already tried'})")
+        if p.get("max_params") and arch.validate(g, p["max_params"]):
+            g2 = arch.fit_budget(g, p["max_params"])
+            if g2 is not None:
+                changes.append(f"{k}: shrunk to fit {p['max_params'] / 1e6:.3g} M parameters")
+                g = g2
+        params[k] = g
+        used += [f["type"] for f in fs if f.get("fix") and any(why.endswith(f["title"]) for _, why in steps)]
     # --- layer widths, from the layer findings (too narrow / too wide)
     target = {f["layer"]: f["fix"]["changes"][0]["to"] for f in fs
               if f["type"] in ("layer_too_narrow", "layer_too_wide") and f.get("fix") and f["fix"]["changes"][0].get("to")}
@@ -497,10 +622,18 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
     tries = 0
     while (not changes or params in seen) and tries < 20:
         tries += 1
-        k = ctx.rng.choice([k for k, p in ctx.free.items() if p["type"] in ("float", "int")] or list(ctx.free))
+        k = ctx.rng.choice([k for k, p in ctx.free.items() if p["type"] in ("float", "int") and params.get(k) is not None] or list(ctx.free))
         p = space[k]
         if p["type"] == "choice":
             params[k] = ctx.rng.choice(p["values"])
+        elif p["type"] == "arch":
+            from .arch import random_mutation
+
+            m = random_mutation(params[k], ctx.rng, p.get("max_params"))
+            if m:
+                params[k] = m[0]
+        elif params.get(k) is None:
+            continue
         else:
             f = math.exp(ctx.rng.gauss(0, jitter * (1 + tries / 5))) if p.get("log") or p["type"] == "int" else None
             params[k] = _clamp(space, k, params[k] * f if f else params[k] + ctx.rng.gauss(0, jitter * (p["high"] - p["low"])))
