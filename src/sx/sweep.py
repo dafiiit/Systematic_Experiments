@@ -196,6 +196,8 @@ class _Suggester:
         hist = []
         for sid in [*self.sweep.get("warm_start", []), self.sweep["id"]]:
             for t in sweep_trials(self.store, sid):
+                if t.get("status") == "killed":
+                    continue
                 hist.append({"id": t["id"], "params": t["params"], "objective": t["objective"], "status": t.get("status"), "sweep": sid})
         return hist
 
@@ -256,7 +258,8 @@ def run_sweep(
     parallel = int(parallel or sweep.get("parallel", 1))
     existing = sweep_trials(store, sweep_id)
     start = max([t.get("trial") or 0 for t in existing] + [-1]) + 1
-    todo = list(range(start, start + max(0, sweep["budget"] - len(existing))))
+    counted = [t for t in existing if t.get("status") != "killed"]  # interrupted trials are re-run, not counted
+    todo = list(range(start, start + max(0, sweep["budget"] - len(counted))))
     if not todo:
         return []
     sug = _Suggester(store, sweep)
@@ -334,7 +337,7 @@ def _run_inprocess(store: Store, sweep: dict, n: int, params: dict, fn: Callable
             cur.finish(status=run_mod.classify_exception(e), error=run_mod._error_info(e))
         else:
             run_mod.mark_crashed(store, q["id"], run_mod.classify_exception(e), f"{type(e).__name__}: {e}")
-        if isinstance(e, KeyboardInterrupt):
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
             raise
     finally:
         run_mod._context = prev
@@ -567,7 +570,7 @@ def compare(store: Store, sweep_ids: list[str]) -> dict:
         best = None
         curve = []
         for i, (t, shared) in enumerate(seq):
-            if t.get("status") in ("running", "queued"):
+            if t.get("status") in ("running", "queued", "killed"):
                 continue
             o = t["objective"]
             if o is not None and (best is None or better(o, best)):

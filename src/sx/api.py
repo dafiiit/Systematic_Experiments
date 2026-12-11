@@ -391,6 +391,27 @@ def run_layers(api: Api, q: dict, body: Any, rid: str) -> dict:
     return {"meta": data["meta"], "series": series, "report": report}
 
 
+@route("GET", "/api/jobs")
+def jobs_list(api: Api, q: dict, body: Any) -> dict:
+    from .jobs import list_jobs
+
+    return {"jobs": list_jobs(api.store)}
+
+
+@route("POST", "/api/jobs/{name}/stop")
+def job_stop(api: Api, q: dict, body: Any, name: str) -> dict:
+    from .jobs import stop
+
+    return stop(api.store, name)
+
+
+@route("POST", "/api/jobs/{name}/start")
+def job_start(api: Api, q: dict, body: Any, name: str) -> dict:
+    from .jobs import start
+
+    return start(api.store, name)
+
+
 @route("GET", "/api/sweep-compare")
 def sweep_compare(api: Api, q: dict, body: Any) -> dict:
     from .sweep import compare as compare_sweeps

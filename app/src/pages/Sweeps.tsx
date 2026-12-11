@@ -33,7 +33,7 @@ export default function Sweeps() {
               { key: "bench", label: "Benchmark", render: (s: any) => <span className="muted">{s.benchmark ?? "–"}</span> },
               { key: "metric", label: "Objective", render: (s: any) => <span className="mono">{s.metric} ({s.mode})</span> },
               { key: "strategy", label: "Strategy", render: (s: any) => <span className="chip">{s.strategy}</span> },
-              { key: "group", label: "Group", render: (s: any) => <span className="muted mono small">{s.group ?? "–"}</span> },
+              { key: "group", label: "Group", render: (s: any) => <span className="muted mono small" style={{ whiteSpace: "nowrap" }}>{s.group ?? "–"}</span> },
               {
                 key: "progress",
                 label: "Trials",

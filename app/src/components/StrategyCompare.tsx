@@ -1,6 +1,6 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useApi } from "../api";
+import { post, useApi } from "../api";
 import { base, Chart, PALETTE, theme } from "./Chart";
 import { DataTable, Loading } from "./ui";
 import { fmtNum, fmtPct } from "../fmt";
@@ -54,7 +54,10 @@ export default function StrategyCompare({ group }: { group: string }) {
     <div className="panel" style={{ marginBottom: 14 }}>
       <div className="panel-head">
         <h2>Which method finds good experiments fastest · <span className="mono">{group}</span></h2>
-        <span className="muted small">line: best so far · dots: each experiment</span>
+        <div className="row">
+          <span className="muted small">line: best so far · dots: each experiment</span>
+          <JobControl name={group} />
+        </div>
       </div>
       <div className="grid g2">
         <Chart option={option!} height={300} onClick={(p: any) => p?.data?.id && nav(`/runs/${p.data.id}`)} />
@@ -78,6 +81,35 @@ export default function StrategyCompare({ group }: { group: string }) {
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Stop / continue the background job (e.g. an experiment loop) that feeds this group. */
+export function JobControl({ name }: { name: string }) {
+  const { data, reload } = useApi<any>("/api/jobs", 3000);
+  const [busy, setBusy] = useState(false);
+  const job = data?.jobs?.find((j: any) => j.name === name);
+  if (!job) return null;
+  const act = async (what: "stop" | "start") => {
+    setBusy(true);
+    try {
+      await post(`/api/jobs/${encodeURIComponent(name)}/${what}`, {});
+      setTimeout(reload, 800);
+    } finally {
+      setTimeout(() => setBusy(false), 1500);
+    }
+  };
+  const running = job.status === "running";
+  const stopping = job.status === "stopping";
+  return (
+    <div className="row">
+      <span className="chip" style={{ background: running ? "#2f6fde" : stopping ? "#c99a06" : undefined, color: running || stopping ? "white" : undefined }}>
+        {job.complete && !running ? "complete" : job.status}
+      </span>
+      {running && <button disabled={busy} onClick={() => act("stop")}>■ Stop</button>}
+      {stopping && <button disabled>Stopping…</button>}
+      {!running && !stopping && !job.complete && <button className="primary" disabled={busy} onClick={() => act("start")}>▶ Continue</button>}
     </div>
   );
 }
