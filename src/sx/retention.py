@@ -17,6 +17,8 @@ def pinned_steps(store: Store, run_id: str) -> set[int]:
         pins |= {r[0] for r in rows}
         rows = con.execute("SELECT step FROM checkpoints WHERE run_id=? AND pinned=1", (run_id,)).fetchall()
         pins |= {r[0] for r in rows}
+    m = store.load_manifest(run_id) or {}
+    pins |= {c["step"] for c in m.get("checkpoints", []) if c.get("pinned")}
     return pins
 
 
@@ -67,8 +69,16 @@ def apply_retention(store: Store, m: dict, keep_none: bool = False) -> list[int]
 
 
 def set_pinned(store: Store, run_id: str, step: int, pinned: bool = True) -> None:
+    """Pin a checkpoint (in the index and in the run's manifest, so it survives a reindex)."""
     with store.tx() as con:
         con.execute("UPDATE checkpoints SET pinned=? WHERE run_id=? AND step=?", (int(pinned), run_id, step))
+    m = store.load_manifest(run_id)
+    if m:
+        for c in m.get("checkpoints", []):
+            if c["step"] == step:
+                c["pinned"] = bool(pinned)
+                store.save_manifest(m)
+                break
 
 
 def gc(store: Store, dry_run: bool = False) -> dict:
@@ -79,11 +89,12 @@ def gc(store: Store, dry_run: bool = False) -> dict:
     top_keep: set[str] = set()
     trial_ids: set[str] = set()
     for s in store.list_sweeps():
-        k = int(s.get("keep_checkpoints", 3))
+        kk = s.get("keep_checkpoints", 3)
+        k = None if kk is None or int(kk) <= 0 else int(kk)
         trials = [t for t in sweep_trials(store, s["id"]) if t.get("objective") is not None]
         rev = s.get("mode", "max") == "max"
         trials.sort(key=lambda t: t["objective"], reverse=rev)
-        top_keep.update(t["id"] for t in trials[:k])
+        top_keep.update(t["id"] for t in (trials if k is None else trials[:k]))
         trial_ids.update(t["id"] for t in sweep_trials(store, s["id"]))
     for r in store.query_runs():
         m = store.load_manifest(r["id"])

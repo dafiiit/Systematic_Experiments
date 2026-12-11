@@ -441,7 +441,7 @@ def resolve_checkpoint(store: Store, run_id: str, step: int | None) -> dict:
     m = store.load_manifest(run_id) or {}
     kept = [c for c in m.get("checkpoints", []) if (store.run_dir(run_id) / c["path"]).exists()]
     if not kept:
-        raise FileNotFoundError(f"{run_id} has no checkpoints on disk")
+        raise FileNotFoundError(f"{run_id} has no checkpoints on disk (deleted by retention? pin checkpoints you will reuse: sx pin {run_id})")
     if step is None:
         return max(kept, key=lambda c: c["step"])
     for c in kept:
@@ -450,7 +450,30 @@ def resolve_checkpoint(store: Store, run_id: str, step: int | None) -> dict:
     raise FileNotFoundError(f"{run_id} has no kept checkpoint at step {step}; available: {[c['step'] for c in kept]}")
 
 
-# ------------------------------------------------------------------------ init
+def use_checkpoint(ref: str, *, store: Store | None = None, map_location: Any = None) -> dict:
+    """Load another run's checkpoint as an input (teacher, ensemble member, init).
+
+    ``ref`` is ``run-0012`` (latest kept) or ``run-0012@500``. The step is pinned, so
+    retention and sweep pruning never delete it, and the active run (if any) records
+    it under ``depends_on`` in its manifest. Returns the loaded checkpoint dict.
+    """
+    from .retention import set_pinned
+
+    run = current()
+    store = store or (run.store if run else None)
+    if store is None:
+        from .store import get_store
+        store = get_store()
+    rid, step = _parse_ref(ref, store)
+    c = resolve_checkpoint(store, rid, step)
+    set_pinned(store, rid, c["step"], True)
+    if run is not None:
+        deps = run.m.setdefault("depends_on", [])
+        if not any(d["run"] == rid and d["step"] == c["step"] for d in deps):
+            deps.append({"run": rid, "step": c["step"]})
+            run.store.save_manifest(run.m)
+    return load_checkpoint(store.run_dir(rid) / c["path"], map_location=map_location)
+
 
 
 def init(

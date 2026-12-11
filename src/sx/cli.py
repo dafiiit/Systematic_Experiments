@@ -353,6 +353,18 @@ def cmd_device(a: argparse.Namespace) -> None:
         print(json.dumps(register_device(store, detect_hardware()), indent=2, default=str))
 
 
+def cmd_pin(a: argparse.Namespace) -> None:
+    from .retention import set_pinned
+    from .run import _parse_ref, resolve_checkpoint
+
+    store = _store()
+    for ref in a.refs:
+        rid, step = _parse_ref(ref, store)
+        c = resolve_checkpoint(store, rid, step)
+        set_pinned(store, rid, c["step"], not a.unpin)
+        print(f"{'unpinned' if a.unpin else 'pinned'} {rid}@{c['step']}")
+
+
 def cmd_gc(a: argparse.Namespace) -> None:
     from .retention import gc
 
@@ -550,6 +562,11 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("gc", help="apply checkpoint retention")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_gc)
+
+    s = sub.add_parser("pin", help="keep checkpoints from retention and sweep pruning (teachers, ensemble members)")
+    s.add_argument("refs", nargs="+", help="run-0012 (latest kept checkpoint) or run-0012@500")
+    s.add_argument("--unpin", action="store_true")
+    s.set_defaults(fn=cmd_pin)
 
     s = sub.add_parser("reindex", help="rebuild the SQLite index from files")
     s.set_defaults(fn=cmd_reindex)

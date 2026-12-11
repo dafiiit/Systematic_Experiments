@@ -92,9 +92,12 @@ reached ~80 % of its long-run score, with ≥ 3 seeds; confirm the top few at fu
 
 ## 5. Lineage, teachers, artifacts ✅ partly / 🔨
 
-* Distillation makes runs depend on runs (student ← teacher ensemble). Record `depends_on` in the
-  manifest (🔨; today it is only in the config `teacher=run-a,run-b`) and **pin** dependency
-  checkpoints so retention/sweep pruning never deletes a teacher. Show the DAG in the app's lineage view.
+* Distillation makes runs depend on runs (student ← teacher ensemble). ✅ Load inputs with
+  `sx.use_checkpoint("run-0012[@step]")`: it pins that checkpoint (retention and sweep pruning skip it,
+  the pin survives `sx reindex`) and records `depends_on` in the active run's manifest. `sx pin <run>`
+  pins by hand. A/B tests (`create_ablation`) keep every run's checkpoints by default; sweeps take
+  `keep_checkpoints: 0` for the same. (Round 3 of exercise 9 lost 4 of 5 teacher checkpoints to the
+  old top-1 default.) 🔨 Show the dependency DAG in the app's lineage view.
 * Per-sample artifacts (`val_per_sample_mse.npy`) are first-class: 🔨 the app shows the worst
   images with predicted vs true keypoints, per-keypoint error bars, and which variant fixed which images.
 

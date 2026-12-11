@@ -108,13 +108,15 @@ def spearman(xs: list[float], ys: list[float]) -> float | None:
 def create_ablation(store: Store | None, name: str, *, base: dict, variants: dict[str, dict], seeds: list[int] | int = 3,
                     metric: str, mode: str = "max", baseline: str = BASELINE, benchmark: str | None = None,
                     group: str | None = None, per_sample: str | None = None, description: str = "",
-                    keep_checkpoints: int = 1) -> dict:
+                    keep_checkpoints: int | None = None) -> dict:
     """Create (or return the existing) ablation called ``name``.
 
     ``variants`` maps a name to overrides on ``base``; the baseline (``base`` by
     default) is added automatically. ``per_sample``: a file each run writes to its
     run directory with one loss value per evaluation sample (numpy .npy); enables a
     paired test over samples (how much of a difference is val-set luck).
+    ``keep_checkpoints``: by default every run keeps its checkpoints, since A/B runs
+    are later reused as ensemble members or teachers; pass k to keep only the top k.
     """
     store = store or get_store()
     for s in store.list_sweeps():

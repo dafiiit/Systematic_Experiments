@@ -183,7 +183,7 @@ def create_sweep(store: Store, spec: dict | str | Path) -> dict:
         "budget": int(spec.get("budget", 20)),
         "parallel": int(spec.get("parallel", 1)),
         "timeout": spec.get("timeout"),
-        "keep_checkpoints": int(spec.get("keep_checkpoints", 3)),
+        "keep_checkpoints": _keep_k(spec.get("keep_checkpoints", 3)),
         "seed": int(spec.get("seed", 0)),
         "command": cmd,
         "cwd": spec.get("cwd") or os.getcwd(),
@@ -409,11 +409,18 @@ def _unflatten(flat: dict) -> dict:
     return out
 
 
+def _keep_k(v) -> int | None:
+    """Sweep checkpoint retention: top-k trials keep checkpoints; None (or <= 0) keeps every trial's."""
+    return None if v is None or int(v) <= 0 else int(v)
+
+
 def prune_sweep_checkpoints(store: Store, sweep_id: str) -> int:
     from .retention import apply_retention
 
     sweep = store.load_sweep(sweep_id) or {}
-    k = int(sweep.get("keep_checkpoints", 3))
+    k = _keep_k(sweep.get("keep_checkpoints", 3))
+    if k is None:
+        return 0
     trials = sweep_trials(store, sweep_id)
     ranked = sorted([t for t in trials if t["objective"] is not None], key=lambda t: t["objective"], reverse=sweep.get("mode", "max") == "max")
     keep = {t["id"] for t in ranked[:k]}
@@ -435,7 +442,7 @@ class Sweep:
 
     def __init__(self, space: dict | None = None, *, metric: str | None = None, mode: str = "max", strategy: str = "random",
                  budget: int = 20, name: str | None = None, benchmark: str | None = None, command: Any = None,
-                 keep_checkpoints: int = 3, seed: int = 0, warm_start: list[str] | None = None, id: str | None = None,
+                 keep_checkpoints: int | None = 3, seed: int = 0, warm_start: list[str] | None = None, id: str | None = None,
                  store: Store | None = None, **extra: Any):
         self.store = store or get_store()
         if id:
