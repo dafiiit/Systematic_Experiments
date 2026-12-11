@@ -259,7 +259,8 @@ def get_run(api: Api, q: dict, body: Any, rid: str) -> dict:
             level = verify_group(group, spec) | {"runs": [g["id"] for g in group]}
         except FileNotFoundError:
             pass
-    m["files"] = {"layers": (d / "layers.jsonl").exists() or (d / "layers_report.json").exists()}
+    m["files"] = {"layers": (d / "layers.jsonl").exists() or (d / "layers_report.json").exists(),
+                  "arch": '"blocks"' in json.dumps(m.get("config") or {})}
     return {
         "manifest": m,
         "notes": (d / "notes.md").read_text(encoding="utf-8") if (d / "notes.md").exists() else "",
@@ -399,6 +400,46 @@ def run_findings(api: Api, q: dict, body: Any, rid: str) -> dict:
     if q.get("recompute"):
         return findings.compute_for_run(api.store, rid)
     return findings.load(api.store, rid) or {"findings": []}
+
+
+@route("GET", "/api/runs/{rid}/arch")
+def run_arch(api: Api, q: dict, body: Any, rid: str) -> dict:
+    """The run's architecture genome (any config value that is one), analyzed per block."""
+    from . import arch, findings
+
+    rid = api.store.resolve_run(rid)
+    m = api.store.load_manifest(rid) or {}
+
+    def find(d: Any, path: str = "") -> tuple[str, dict] | None:
+        if isinstance(d, dict):
+            if isinstance(d.get("blocks"), list) and all(isinstance(b, dict) and "t" in b for b in d["blocks"]):
+                return path, d
+            for k, v in d.items():
+                r = find(v, f"{path}.{k}" if path else k)
+                if r:
+                    return r
+        return None
+
+    hit = find(m.get("config") or {})
+    if not hit:
+        return {"genome": None}
+    key, g = hit
+    a = arch.analyze(g)
+    fd = findings.load(api.store, rid, compute_missing=m.get("status") not in ("running", "queued")) or {"findings": []}
+    per_block: dict[int, list] = {}
+    for f in fd["findings"]:
+        i = arch.block_of(f.get("layer") or "")
+        if i is not None:
+            per_block.setdefault(i, []).append({"type": f["type"], "severity": f["severity"], "title": f["title"], "layer": f["layer"]})
+    rows = [{**r, "block": g["blocks"][r["i"]], "findings": per_block.get(r["i"], [])} for r in a["blocks"]]
+    parent = None
+    prop = m.get("proposal") or {}
+    if prop.get("base_trial"):
+        pm = api.store.load_manifest(prop["base_trial"]) or {}
+        ph = find(pm.get("config") or {})
+        parent = {"run": prop["base_trial"], "describe": arch.describe(ph[1])} if ph else None
+    return {"key": key, "genome": g, "describe": arch.describe(g), "params": a["params"], "out_params": a["out_params"],
+            "error": a["error"], "blocks": rows, "parent": parent}
 
 
 @route("GET", "/api/sweeps/{sid}/findings")

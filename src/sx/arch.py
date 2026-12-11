@@ -158,8 +158,9 @@ def genome_hash(genome: dict) -> str:
 def block_of(layer_name: str) -> int | None:
     """``blocks.3.c1`` → 3; ``out`` → None."""
     parts = layer_name.split(".")
-    if len(parts) >= 2 and parts[0] == "blocks" and parts[1].isdigit():
-        return int(parts[1])
+    for a, b in zip(parts, parts[1:]):  # tolerate wrappers: net.blocks.3.c1
+        if a == "blocks" and b.isdigit():
+            return int(b)
     return None
 
 

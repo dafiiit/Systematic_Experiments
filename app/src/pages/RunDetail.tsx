@@ -6,8 +6,9 @@ import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Markdown, RunLi
 import { fmtBytes, fmtDate, fmtDuration, fmtNum, runDuration } from "../fmt";
 import Layers from "../components/Layers";
 import { RunFindings } from "../components/Findings";
+import Architecture from "../components/Architecture";
 
-type Tab = "metrics" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
+type Tab = "metrics" | "arch" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
 
 export default function RunDetail() {
   const { id } = useParams();
@@ -106,6 +107,7 @@ export default function RunDetail() {
         onChange={setTab}
         tabs={[
           { id: "metrics", label: "Metrics", count: data.metric_keys.length },
+          { id: "arch", label: "Architecture", hidden: !m.files?.arch },
           { id: "layers", label: "Layers", hidden: !m.files?.layers },
           { id: "config", label: "Config" },
           { id: "checkpoints", label: "Checkpoints", count: m.checkpoints?.filter((c: any) => c.kept !== false).length },
@@ -118,6 +120,7 @@ export default function RunDetail() {
         ]}
       />
       {tab === "metrics" && <Metrics runId={m.id} live={live} />}
+      {tab === "arch" && <Architecture runId={m.id} />}
       {tab === "layers" && <Layers runId={m.id} live={live} />}
       {tab === "config" && <ConfigView config={m.config} />}
       {tab === "checkpoints" && <Checkpoints m={m} reload={reload} children={data.children} />}
