@@ -295,3 +295,30 @@ def test_proposers_and_compare(tmp_path):
         assert bests == sorted(bests)
     gp = next(sw for sw in c["sweeps"] if sw["strategy"] == "gp-ei")
     assert gp["calibration"]["n"] == 4 and math.isfinite(gp["calibration"]["mae"])
+
+
+def test_gp_learns_relevance_and_doctor_respects_check():
+    import random
+
+    import numpy as np
+
+    from sx.proposers import GP, Context, propose_doctor
+
+    # only dimension 0 matters: its lengthscale must come out shorter than the rest
+    rng = np.random.default_rng(0)
+    X = rng.uniform(size=(30, 5))
+    gp = GP(X, np.sin(6 * X[:, 0]), random.Random(0))
+    assert gp.ls[0] < 0.5 * gp.ls[1:].min()
+
+    # doctor grows the width past a budget; the check makes it shrink back under
+    space = {"width": {"type": "int", "low": 4, "high": 512, "log": True}, "lr": {"type": "float", "low": 1e-4, "high": 1e-2, "log": True}}
+    hist = [{"id": f"r{i}", "params": {"width": w, "lr": 1e-3}, "objective": float(w), "status": "finished"} for i, w in enumerate((40, 60, 80))]
+
+    def check(p):
+        return None if p["width"] <= 100 else f"width {p['width']} too big"
+
+    ctx = Context(space=space, history=hist, mode="max", rng=random.Random(1), n_init=3,
+                  options={"linear": ["width"], "check": check}, store=None, seed=0, trial=4)
+    for _ in range(5):
+        p, info = propose_doctor(ctx)
+        assert check(p) is None and p not in [h["params"] for h in hist]

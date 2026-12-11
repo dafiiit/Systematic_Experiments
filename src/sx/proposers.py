@@ -228,7 +228,24 @@ class GP:
             if lml is not None and (best is None or lml > best[0]):
                 best = (lml, ls, noise)
         assert best is not None
-        _, self.ls, self.noise = best
+        # Random search alone never beats the isotropic start in ~20 dims, which left every
+        # lengthscale equal (no ARD). Refine per dimension by coordinate ascent on the LML.
+        lml, ls, noise = best
+        for _ in range(4):
+            improved = False
+            for j in list(range(d)) + [-1]:
+                for f in (0.25, 0.5, 2.0, 4.0):
+                    if j < 0:
+                        ls2, n2 = ls, float(min(0.5, max(1e-3, noise * f)))
+                    else:
+                        ls2, n2 = ls.copy(), noise
+                        ls2[j] = min(20.0, max(0.03, ls2[j] * f))
+                    v = self._lml(ls2, n2)
+                    if v is not None and v > lml + 1e-9:
+                        lml, ls, noise, improved = v, ls2, n2, True
+            if not improved:
+                break
+        self.ls, self.noise = ls, noise
         K = _matern52(X, X, self.ls) + (self.noise + 1e-8) * np.eye(n)
         self.L = np.linalg.cholesky(K)
         self.alpha = np.linalg.solve(self.L.T, np.linalg.solve(self.L, self.y))
@@ -404,6 +421,8 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
         dropout: dropout                      # raised when overfitting
         weight_decay: wd                      # raised when overfitting
         lr: lr                                # tuned from update ratios
+        check: "module:fn"                     # fn(params) -> None or why invalid;
+                                              # size knobs are shrunk until it passes
     """
     opts = ctx.options
     best = ctx.best()
@@ -451,13 +470,15 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
                 if key in params and params[key] is not None:
                     old = params[key]
                     params[key] = _clamp(space, key, old + 0.1 if f == "+" else old * 3)
-                    changes.append(f"{key}: {_fmt(old)}→{_fmt(params[key])} (val/train loss {gap:.2f}: overfitting)")
+                    if params[key] != old:
+                        changes.append(f"{key}: {_fmt(old)}→{_fmt(params[key])} (val/train loss {gap:.2f}: overfitting)")
         elif gap < 1.1:
             for key, f in ((opts.get("dropout"), "-"), (opts.get("weight_decay"), "/")):
                 if key in params and params[key] is not None:
                     old = params[key]
                     params[key] = _clamp(space, key, old - 0.1 if f == "-" else old / 3)
-                    changes.append(f"{key}: {_fmt(old)}→{_fmt(params[key])} (val ≈ train loss {gap:.2f}: underfitting, less regularization)")
+                    if params[key] != old:
+                        changes.append(f"{key}: {_fmt(old)}→{_fmt(params[key])} (val ≈ train loss {gap:.2f}: underfitting, less regularization)")
     # --- learning rate from update ratios (healthy ≈ 1e-3 per step)
     lr_key = opts.get("lr")
     if lr_key in params and series:
@@ -487,6 +508,33 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
             params[k] = _clamp(space, k, params[k] * f if f else params[k] + ctx.rng.gauss(0, jitter * (p["high"] - p["low"])))
         if not changes:
             changes.append(f"no clear diagnosis: explore {k}")
+    # --- respect hard constraints (e.g. a parameter budget): shrink the size knobs until valid
+    check = _load_check(opts.get("check"))
+    if check is not None:
+        cv = opts.get("conv") or {}
+        size_keys = [k for k in (cv.get("base"), *(opts.get("linear") or [])) if k in params]
+        growth = cv.get("growth") if cv.get("growth") in params else None
+        problem = check(params)
+        first, steps = problem, 0
+        while problem and steps < 60:
+            steps += 1
+            grown = [k for k in size_keys if params[k] > best["params"].get(k, params[k])]
+            if steps <= 6 and grown:  # first give back what this proposal added
+                for k in grown:
+                    params[k] = _clamp(space, k, (params[k] + best["params"][k]) / 2)
+            else:  # then shrink everything a bit, growth towards 1
+                for k in size_keys:
+                    params[k] = _clamp(space, k, params[k] * 0.9)
+                if growth and params[growth] > 1.0:
+                    params[growth] = _clamp(space, growth, max(1.0, params[growth] * 0.95))
+            problem = check(params)
+            if not problem and params in seen:  # shrinking landed on a tried config: nudge a non-size knob
+                k = ctx.rng.choice([k for k, p in ctx.free.items() if p["type"] == "float" and k not in size_keys + [growth]] or list(ctx.free))
+                p = space[k]
+                params[k] = ctx.rng.choice(p["values"]) if p["type"] == "choice" else _clamp(space, k, params[k] * math.exp(ctx.rng.gauss(0, jitter)) if p.get("log") else params[k] + ctx.rng.gauss(0, jitter * (p["high"] - p["low"])))
+                problem = check(params)
+        if first:
+            changes.append(f"shrunk to fit ({first})" + (" — still invalid" if problem else ": " + ", ".join(f"{k}={_fmt(params[k])}" for k in size_keys + ([growth] if growth else []))))
     return {k: params.get(k) for k in ctx.free}, {
         "method": "doctor",
         "base_trial": best["id"],
@@ -494,6 +542,22 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
         "changes": changes,
         "explanation": f"from {best['id']}: " + "; ".join(changes),
     }
+
+
+def _load_check(spec: Any) -> Callable[[dict], str | None] | None:
+    """``"module:function"`` → function(params) returning None if valid, else a reason."""
+    if not spec:
+        return None
+    if callable(spec):
+        return spec
+    import importlib
+    import os
+    import sys
+
+    if os.getcwd() not in sys.path:
+        sys.path.insert(0, os.getcwd())
+    mod, _, fn = str(spec).partition(":")
+    return getattr(importlib.import_module(mod), fn)
 
 
 def _fmt(v: Any) -> str:
