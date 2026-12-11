@@ -229,3 +229,69 @@ def test_energy_parsers_and_fallback(monkeypatch):
     r = energy.measure_energy(lambda: None)
     assert r["j_per_inference"] is None and "macmon" in r["note"]
     energy.detect_backend(refresh=True)
+
+
+def test_layer_diagnostics(tmp_path):
+    import json
+
+    import torch
+    import torch.nn as nn
+
+    import sx
+
+    torch.manual_seed(0)
+    X = torch.randn(256, 1, 8, 8)
+    Y = X.mean((1, 2, 3)).unsqueeze(1).repeat(1, 3)
+    m = nn.Sequential(nn.Conv2d(1, 8, 3, padding=1), nn.BatchNorm2d(8), nn.ReLU(), nn.MaxPool2d(2), nn.Flatten(),
+                      nn.Linear(8 * 16, 64), nn.ReLU(), nn.Linear(64, 3))
+    run = sx.init(config={}, dir=tmp_path / ".sx", capture_output=False)
+    sx.watch(m, every=5)
+    opt = torch.optim.Adam(m.parameters(), 1e-2)
+    for it in range(30):
+        loss = nn.functional.mse_loss(m(X[:64]), Y[:64])
+        opt.zero_grad(); loss.backward(); opt.step()
+        sx.log({"train/loss": float(loss)}, step=it)
+    rep = sx.analyze_layers(m, [(X[64:], Y[64:])], nn.functional.mse_loss)
+    sx.finish()
+    names = [l["name"] for l in rep["layers"]]
+    assert names == ["0", "5", "7"]
+    conv, fc, out = rep["layers"]
+    assert conv["measured_at"] == "next layer input" and fc["measured_at"] == "next layer input"
+    assert out["suggestion"] == "output" and out["importance"] is None
+    assert abs(conv["importance"] + fc["importance"] - 1) < 1e-6
+    assert all(p["loss_ratio"] > 0 for p in conv["prune_curve"]) and conv["suggestion"] in ("shrink", "grow", "ok")
+    lines = [json.loads(l) for l in (run.dir / "layers.jsonl").read_text().splitlines()]
+    assert lines[0]["kind"] == "meta" and len(lines) >= 6
+    assert {"g_norm", "update_ratio", "dead_frac", "eff_width"} <= set(lines[-1]["layers"]["0"])
+    assert (run.dir / "layers_report.json").exists()
+
+
+def test_proposers_and_compare(tmp_path):
+    import math
+
+    import sx
+    from sx.sweep import compare
+
+    store = sx.get_store(tmp_path / ".sx")
+    space = {"x": {"type": "float", "low": -2.0, "high": 2.0}, "k": ["a", "b"], "n": {"type": "int", "low": 1, "high": 8}}
+
+    def f(c):
+        sx.init(config=c, dir=tmp_path / ".sx", capture_output=False)
+        sx.log({"score": -(c.x - 0.5) ** 2 + (0.3 if c.k == "b" else 0) - 0.05 * abs(c.n - 4)}, step=0)
+
+    init = sx.Sweep(space=space, metric="score", strategy="random", budget=4, store=store, group="g")
+    init.run(f)
+    ids = []
+    for strat in ("random", "tpe", "gp-ei", "thompson", "gp-ucb", "doctor"):
+        s = sx.Sweep(space=space, metric="score", strategy=strat, budget=4, warm_start=[init.id], store=store, group="g")
+        s.run(f)
+        ids.append(s.id)
+        trials = s.report()["trials"]
+        assert len(trials) == 4 and all(t["proposal"]["method"] == strat for t in trials)
+    c = compare(store, ids)
+    for sw in c["sweeps"]:
+        assert sw["shared"] == 4 and sw["trials"] == 4 and len(sw["curve"]) == 8
+        bests = [p["best"] for p in sw["curve"] if p["best"] is not None]
+        assert bests == sorted(bests)
+    gp = next(sw for sw in c["sweeps"] if sw["strategy"] == "gp-ei")
+    assert gp["calibration"]["n"] == 4 and math.isfinite(gp["calibration"]["mae"])

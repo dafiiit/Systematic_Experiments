@@ -259,6 +259,7 @@ def get_run(api: Api, q: dict, body: Any, rid: str) -> dict:
             level = verify_group(group, spec) | {"runs": [g["id"] for g in group]}
         except FileNotFoundError:
             pass
+    m["files"] = {"layers": (d / "layers.jsonl").exists() or (d / "layers_report.json").exists()}
     return {
         "manifest": m,
         "notes": (d / "notes.md").read_text(encoding="utf-8") if (d / "notes.md").exists() else "",
@@ -372,6 +373,32 @@ def lineage(api: Api, q: dict, body: Any) -> dict:
     edges = [{"from": r["parent"], "to": r["id"], "kind": "resume", "step": r.get("parent_step")} for r in runs if r.get("parent")]
     edges += [{"from": r["rerun_of"], "to": r["id"], "kind": "rerun"} for r in runs if r.get("rerun_of")]
     return {"nodes": nodes, "edges": edges}
+
+
+@route("GET", "/api/runs/{rid}/layers")
+def run_layers(api: Api, q: dict, body: Any, rid: str) -> dict:
+    from .diagnostics import read_layer_series
+
+    d = api.store.run_dir(rid)
+    data = read_layer_series(d / "layers.jsonl")
+    series = data["series"]
+    n = int(q.get("max_points", 200))
+    if len(series) > n:  # keep first/last, thin the middle evenly
+        idx = sorted({round(i * (len(series) - 1) / (n - 1)) for i in range(n)})
+        series = [series[i] for i in idx]
+    rp = d / "layers_report.json"
+    report = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else None
+    return {"meta": data["meta"], "series": series, "report": report}
+
+
+@route("GET", "/api/sweep-compare")
+def sweep_compare(api: Api, q: dict, body: Any) -> dict:
+    from .sweep import compare as compare_sweeps
+
+    ids = [i for i in q.get("ids", "").split(",") if i]
+    if not ids and q.get("group"):
+        ids = [s["id"] for s in api.store.list_sweeps() if s.get("group") == q["group"]]
+    return compare_sweeps(api.store, sorted(ids))
 
 
 @route("GET", "/api/sweeps")

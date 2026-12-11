@@ -35,6 +35,18 @@ def profile(*args, **kwargs):  # noqa: D103
     return profile_model(*args, **kwargs)
 
 
+def watch(*args, **kwargs):  # noqa: D103
+    from .diagnostics import watch as _watch
+
+    return _watch(*args, **kwargs)
+
+
+def analyze_layers(*args, **kwargs):  # noqa: D103
+    from .diagnostics import analyze_layers as _analyze
+
+    return _analyze(*args, **kwargs)
+
+
 def export(*args, **kwargs):  # noqa: D103
     from .exporting import export as _export
 
@@ -45,4 +57,5 @@ __all__ = [
     "init", "log", "checkpoint", "restore", "finish", "device", "note", "current", "load_checkpoint",
     "Run", "Config", "Diverged", "Sweep", "SummaryWriter", "Store", "get_store",
     "seed_everything", "worker_init_fn", "generator", "evaluate", "profile", "export",
+    "watch", "analyze_layers",
 ]

@@ -306,6 +306,8 @@ class Run:
             if self._finished:
                 return
             self._finished = True
+            if "sx.diagnostics" in sys.modules:
+                sys.modules["sx.diagnostics"].close_for_run(self)
             if status is None:
                 status = "finished"
             self.m["status"] = status

@@ -141,6 +141,9 @@ def create_sweep(store: Store, spec: dict | str | Path) -> dict:
         "cwd": spec.get("cwd") or os.getcwd(),
         "space": space,
         "warm_start": spec.get("warm_start") or [],
+        "n_init": int(spec.get("n_init", 3)),
+        "options": spec.get("options") or {},
+        "group": spec.get("group"),
         "description": spec.get("description", ""),
         "status": "created",
         "created": time.time(),
@@ -174,86 +177,56 @@ def sweep_trials(store: Store, sweep_id: str) -> list[dict]:
 
 
 class _Suggester:
+    """Picks trial parameters: grid enumeration or a proposer (see sx.proposers)."""
+
+    ALIASES = {"optuna": "tpe", "bayes": "gp-ei", "gp": "gp-ei", "ts": "thompson"}
+
     def __init__(self, store: Store, sweep: dict):
+        from .proposers import PROPOSERS
+
         self.store, self.sweep = store, sweep
         self.space = sweep["space"]
-        self.strategy = sweep["strategy"]
+        self.strategy = self.ALIASES.get(sweep["strategy"], sweep["strategy"])
+        if self.strategy != "grid" and self.strategy not in PROPOSERS:
+            raise ValueError(f"unknown strategy {sweep['strategy']!r}; available: grid, {', '.join(sorted(PROPOSERS))}")
         self._lock = threading.Lock()
-        self._study = None
-        self._pending: dict[int, Any] = {}
-        if self.strategy in ("tpe", "optuna", "bayes"):
-            self._init_optuna()
+        self.info: dict[int, dict] = {}
 
-    def _dists(self):
-        import optuna.distributions as D
-
-        d = {}
-        for k, p in self.space.items():
-            if p["type"] == "float":
-                d[k] = D.FloatDistribution(p["low"], p["high"], log=p["log"])
-            elif p["type"] == "int":
-                d[k] = D.IntDistribution(p["low"], p["high"], log=p.get("log", False), step=1 if p.get("log") else p.get("step", 1))
-            elif p["type"] == "choice":
-                d[k] = D.CategoricalDistribution(p["values"])
-        return d
-
-    def _init_optuna(self) -> None:
-        try:
-            import optuna
-        except ImportError as e:  # pragma: no cover
-            raise RuntimeError("strategy 'tpe' needs optuna: pip install optuna") from e
-        optuna.logging.set_verbosity(optuna.logging.WARNING)
-        direction = "maximize" if self.sweep.get("mode", "max") == "max" else "minimize"
-        self._study = optuna.create_study(direction=direction, sampler=optuna.samplers.TPESampler(seed=self.sweep.get("seed", 0)))
-        dists = self._dists()
-        # warm start: past trials of this sweep and of the listed sweeps
-        for sid in [self.sweep["id"], *self.sweep.get("warm_start", [])]:
+    def history(self) -> list[dict]:
+        hist = []
+        for sid in [*self.sweep.get("warm_start", []), self.sweep["id"]]:
             for t in sweep_trials(self.store, sid):
-                params = {k: t["params"].get(k) for k in dists}
-                if any(v is None for v in params.values()):
-                    continue
-                try:
-                    for k, v in params.items():
-                        if not dists[k]._contains(dists[k].to_internal_repr(v)):
-                            raise ValueError
-                except (ValueError, TypeError):
-                    continue
-                state = optuna.trial.TrialState.COMPLETE if t["objective"] is not None else optuna.trial.TrialState.FAIL
-                if t.get("status") in ("running", "queued"):
-                    continue
-                self._study.add_trial(optuna.trial.create_trial(params=params, distributions=dists, value=t["objective"], state=state))
+                hist.append({"id": t["id"], "params": t["params"], "objective": t["objective"], "status": t.get("status"), "sweep": sid})
+        return hist
 
     def suggest(self, n: int) -> dict:
+        from .proposers import PROPOSERS, Context
+
         with self._lock:
-            if self._study is not None:
-                tr = self._study.ask(self._dists())
-                self._pending[n] = tr
-                params = dict(tr.params)
-            elif self.strategy == "grid":
+            if self.strategy == "grid":
                 keys = list(self.space)
                 combos = itertools.product(*[_grid_values(self.space[k]) for k in keys])
                 params = dict(zip(keys, next(itertools.islice(combos, n, None))))
+                info = {"method": "grid"}
             else:
-                rng = random.Random(f"{self.sweep.get('seed', 0)}-{n}")
-                params = {k: _sample(p, rng) for k, p in self.space.items() if p["type"] != "fixed"}
+                hist = self.history()
+                ctx = Context(
+                    space=self.space, history=hist, mode=self.sweep.get("mode", "max"),
+                    rng=random.Random(f"{self.sweep.get('seed', 0)}-{self.sweep['id']}-{n}-{self.strategy}"),
+                    n_init=int(self.sweep.get("n_init", 3)), options=self.sweep.get("options") or {},
+                    store=self.store, seed=int(self.sweep.get("seed", 0)), trial=n,
+                )
+                params, info = PROPOSERS[self.strategy](ctx)
+                params = dict(params)
+                info = {**info, "history_size": len([h for h in hist if h.get("status") not in ("running", "queued")])}
             for k, p in self.space.items():
                 if p["type"] == "fixed":
                     params[k] = p["value"]
+            self.info[n] = info
             return params
 
-    def tell(self, n: int, objective: float | None) -> None:
-        if self._study is None:
-            return
-        import optuna
-
-        with self._lock:
-            tr = self._pending.pop(n, None)
-            if tr is None:
-                return
-            if objective is None:
-                self._study.tell(tr, state=optuna.trial.TrialState.FAIL)
-            else:
-                self._study.tell(tr, objective)
+    def tell(self, n: int, objective: float | None) -> None:  # proposers are stateless
+        return None
 
 
 # ------------------------------------------------------------------------- runner
@@ -293,8 +266,9 @@ def run_sweep(
 
     def one(n: int) -> dict:
         params = sug.suggest(n)
+        info = sug.info.get(n)
         if fn is not None:
-            m = _run_inprocess(store, sweep, n, params, fn)
+            m = _run_inprocess(store, sweep, n, params, fn, proposal=info)
         else:
             from .launch import launch
 
@@ -305,6 +279,11 @@ def run_sweep(
                 trial=n, benchmark=sweep.get("benchmark"), timeout=sweep.get("timeout"), stream=stream,
             )
         obj = _objective(m, sweep)
+        if info is not None:
+            m2 = store.load_manifest(m["id"]) or m
+            m2["proposal"] = info
+            store.save_manifest(m2)
+            m = m2
         sug.tell(n, obj)
         rec = {"id": m["id"], "trial": n, "status": m.get("status"), "objective": obj, "params": params}
         if on_trial:
@@ -337,8 +316,11 @@ def _objective(m: dict, sweep: dict) -> float | None:
     return v if v is not None and math.isfinite(v) else None
 
 
-def _run_inprocess(store: Store, sweep: dict, n: int, params: dict, fn: Callable) -> dict:
+def _run_inprocess(store: Store, sweep: dict, n: int, params: dict, fn: Callable, proposal: dict | None = None) -> dict:
     q = run_mod.create_queued_run(store, kind="trial", sweep=sweep["id"], trial=n, benchmark=sweep.get("benchmark"), config=params)
+    if proposal is not None:
+        q["proposal"] = proposal
+        store.save_manifest(q)
     prev = run_mod._context
     run_mod._context = {"run_id": q["id"], "sweep": sweep["id"], "trial": n, "kind": "trial", "overrides": params, "benchmark": sweep.get("benchmark")}
     try:
@@ -401,13 +383,13 @@ class Sweep:
     def __init__(self, space: dict | None = None, *, metric: str | None = None, mode: str = "max", strategy: str = "random",
                  budget: int = 20, name: str | None = None, benchmark: str | None = None, command: Any = None,
                  keep_checkpoints: int = 3, seed: int = 0, warm_start: list[str] | None = None, id: str | None = None,
-                 store: Store | None = None):
+                 store: Store | None = None, **extra: Any):
         self.store = store or get_store()
         if id:
             self.id = self.store.resolve_sweep(id)
         else:
             spec = dict(space=space, metric=metric, mode=mode, strategy=strategy, budget=budget, name=name, benchmark=benchmark,
-                        command=command, keep_checkpoints=keep_checkpoints, seed=seed, warm_start=warm_start or [])
+                        command=command, keep_checkpoints=keep_checkpoints, seed=seed, warm_start=warm_start or [], **extra)
             self.id = create_sweep(self.store, {k: v for k, v in spec.items() if v is not None})["id"]
 
     def run(self, fn: Callable[[Config], Any] | None = None, budget: int | None = None, parallel: int | None = None) -> list[dict]:
@@ -558,7 +540,49 @@ def report(store: Store, sweep_id: str, top: int = 10) -> dict:
         "trials": [
             {"id": t["id"], "trial": t.get("trial"), "status": t["status"], "objective": t["objective"], "final": t["final"],
              "params": t["params"], "created": t.get("created"), "ended": t.get("ended"), "device": t.get("device"),
-             "error": None}
+             "error": None, "proposal": (store.load_manifest(t["id"]) or {}).get("proposal")}
             for t in trials
         ],
     }
+
+
+def compare(store: Store, sweep_ids: list[str]) -> dict:
+    """Best-so-far curves of several sweeps (e.g. one per proposer on the same space).
+
+    Trials inherited via ``warm_start`` count as the shared starting point, so the
+    x axis is "experiments run in total" and every method starts from the same
+    knowledge.
+    """
+    out = []
+    for sid in sweep_ids:
+        sw = store.load_sweep(sid)
+        if not sw:
+            continue
+        mode = sw.get("mode", "max")
+        better = (lambda a, b: a > b) if mode == "max" else (lambda a, b: a < b)
+        seq = []
+        for w in sw.get("warm_start") or []:
+            seq += [(t, True) for t in sweep_trials(store, w)]
+        seq += [(t, False) for t in sweep_trials(store, sid)]
+        best = None
+        curve = []
+        for i, (t, shared) in enumerate(seq):
+            if t.get("status") in ("running", "queued"):
+                continue
+            o = t["objective"]
+            if o is not None and (best is None or better(o, best)):
+                best = o
+            prop = None if shared else (store.load_manifest(t["id"]) or {}).get("proposal")
+            curve.append({"n": len(curve) + 1, "id": t["id"], "objective": o, "best": best, "shared": shared, "status": t.get("status"),
+                          "pred_mean": (prop or {}).get("pred_mean"), "pred_low": (prop or {}).get("pred_low"), "pred_high": (prop or {}).get("pred_high")})
+        own = [c for c in curve if not c["shared"]]
+        pred = [c for c in own if c["pred_mean"] is not None and c["objective"] is not None]
+        calib = None
+        if pred:
+            inside = sum(1 for c in pred if (c["pred_low"] or -math.inf) <= c["objective"] <= (c["pred_high"] or math.inf))
+            err = sum(abs(c["pred_mean"] - c["objective"]) for c in pred) / len(pred)
+            calib = {"n": len(pred), "mae": err, "coverage_1sd": inside / len(pred)}
+        out.append({"id": sid, "name": sw.get("name"), "strategy": sw.get("strategy"), "group": sw.get("group"), "mode": mode,
+                    "metric": sw.get("metric"), "status": sw.get("status"), "shared": len(curve) - len(own), "trials": len(own),
+                    "best": best, "curve": curve, "calibration": calib})
+    return {"sweeps": out}
