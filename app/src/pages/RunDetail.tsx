@@ -5,6 +5,7 @@ import { Chart, lineOption } from "../components/Chart";
 import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Markdown, RunLink, Status, Tabs } from "../components/ui";
 import { fmtBytes, fmtDate, fmtDuration, fmtNum, runDuration } from "../fmt";
 import Layers from "../components/Layers";
+import { RunFindings } from "../components/Findings";
 
 type Tab = "metrics" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
 
@@ -59,6 +60,7 @@ export default function RunDetail() {
       )}
 
       {m.proposal && <Proposal p={m.proposal} actual={best?.value} />}
+      {m.status !== "queued" && <RunFindings runId={m.id} live={live} />}
 
       <div className="grid g3" style={{ marginBottom: 16 }}>
         <div className="panel">

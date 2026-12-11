@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useApi } from "../api";
+import { SweepFindings } from "../components/Findings";
 import { base, Chart, PALETTE, STATUS_COLORS, theme } from "../components/Chart";
 import { DataTable, Empty, ErrorBox, Loading, RunLink, Stat, Status } from "../components/ui";
 import { fmtDuration, fmtNum, fmtPct } from "../fmt";
@@ -68,6 +69,8 @@ export default function SweepDetail() {
           </div>
         </div>
       </div>
+
+      <SweepFindings sweepId={s.id} live={live} />
 
       <div className="panel" style={{ marginBottom: 14 }}>
         <h2>Marginals · objective vs. each parameter</h2>

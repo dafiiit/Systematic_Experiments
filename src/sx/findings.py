@@ -647,6 +647,11 @@ def on_finish(run: Any) -> None:
 # ------------------------------------------------------------------ sweeps
 
 
+GENERIC_TITLES = {"layer_too_narrow": "A layer is too narrow", "layer_too_wide": "A layer is wider than needed",
+                  "dead_units": "Many dead units in a layer", "plateau": "Plateau / stalled", "underfitting": "Underfitting",
+                  "overfitting": "Overfitting"}
+
+
 def sweep_summary(store: Any, sweep_id: str) -> dict:
     """How often each finding type occurs in a sweep's trials and how it goes with the objective."""
     from .sweep import sweep_trials
@@ -662,7 +667,8 @@ def sweep_summary(store: Any, sweep_id: str) -> dict:
     by_type: dict[str, dict] = {}
     for t, types, fs in rows:
         for x in fs:
-            e = by_type.setdefault(x["type"], {"type": x["type"], "title": x["title"], "detector": x.get("detector"),
+            title = GENERIC_TITLES.get(x["type"], x["title"])
+            e = by_type.setdefault(x["type"], {"type": x["type"], "title": title, "detector": x.get("detector"),
                                               "severity": x["severity"], "runs": [], "count": 0})
             if t["id"] not in e["runs"]:
                 e["runs"].append(t["id"])
