@@ -3,6 +3,7 @@ import { useApi } from "../api";
 import { STATUS_COLORS } from "../components/Chart";
 import { DataTable, Empty, ErrorBox, Loading } from "../components/ui";
 import { fmtAgo } from "../fmt";
+import StrategyCompare from "../components/StrategyCompare";
 
 export default function Sweeps() {
   const { data, error } = useApi<any>("/api/sweeps", 5000);
@@ -19,6 +20,8 @@ export default function Sweeps() {
       {!data ? (
         <Loading />
       ) : (
+        <>
+        {[...new Set<string>(data.sweeps.filter((s: any) => s.group).map((s: any) => s.group))].map((g) => <StrategyCompare key={g} group={g} />)}
         <div className="panel flush">
           <DataTable
             rows={data.sweeps}
@@ -30,6 +33,7 @@ export default function Sweeps() {
               { key: "bench", label: "Benchmark", render: (s: any) => <span className="muted">{s.benchmark ?? "–"}</span> },
               { key: "metric", label: "Objective", render: (s: any) => <span className="mono">{s.metric} ({s.mode})</span> },
               { key: "strategy", label: "Strategy", render: (s: any) => <span className="chip">{s.strategy}</span> },
+              { key: "group", label: "Group", render: (s: any) => <span className="muted mono small">{s.group ?? "–"}</span> },
               {
                 key: "progress",
                 label: "Trials",
@@ -53,6 +57,7 @@ export default function Sweeps() {
             ]}
           />
         </div>
+        </>
       )}
     </div>
   );

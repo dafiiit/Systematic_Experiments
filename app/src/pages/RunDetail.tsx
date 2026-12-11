@@ -4,8 +4,9 @@ import { post, put, useApi } from "../api";
 import { Chart, lineOption } from "../components/Chart";
 import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Markdown, RunLink, Status, Tabs } from "../components/ui";
 import { fmtBytes, fmtDate, fmtDuration, fmtNum, runDuration } from "../fmt";
+import Layers from "../components/Layers";
 
-type Tab = "metrics" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
+type Tab = "metrics" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
 
 export default function RunDetail() {
   const { id } = useParams();
@@ -57,6 +58,8 @@ export default function RunDetail() {
         </div>
       )}
 
+      {m.proposal && <Proposal p={m.proposal} actual={best?.value} />}
+
       <div className="grid g3" style={{ marginBottom: 16 }}>
         <div className="panel">
           <h3>Provenance</h3>
@@ -101,6 +104,7 @@ export default function RunDetail() {
         onChange={setTab}
         tabs={[
           { id: "metrics", label: "Metrics", count: data.metric_keys.length },
+          { id: "layers", label: "Layers", hidden: !m.files?.layers },
           { id: "config", label: "Config" },
           { id: "checkpoints", label: "Checkpoints", count: m.checkpoints?.filter((c: any) => c.kept !== false).length },
           { id: "evals", label: "Evals", count: data.evals.length },
@@ -112,6 +116,7 @@ export default function RunDetail() {
         ]}
       />
       {tab === "metrics" && <Metrics runId={m.id} live={live} />}
+      {tab === "layers" && <Layers runId={m.id} live={live} />}
       {tab === "config" && <ConfigView config={m.config} />}
       {tab === "checkpoints" && <Checkpoints m={m} reload={reload} children={data.children} />}
       {tab === "evals" && <EvalsTable evals={data.evals} />}
@@ -435,6 +440,39 @@ function Env({ m }: { m: any }) {
           </table>
         </div>
       </div>
+    </div>
+  );
+}
+
+function Proposal({ p, actual }: { p: any; actual?: number }) {
+  return (
+    <div className="panel" style={{ marginBottom: 14 }}>
+      <div className="row">
+        <h3 style={{ margin: 0 }}>Why this experiment</h3>
+        <span className="chip">{p.method}</span>
+        {p.pred_mean != null && (
+          <span className="muted small">
+            predicted <b>{fmtNum(p.pred_mean, 4)}</b> ({fmtNum(p.pred_low, 4)} – {fmtNum(p.pred_high, 4)}){actual != null && <> · actual <b>{fmtNum(actual, 4)}</b></>}
+            {p.best_so_far != null && <> · best so far {fmtNum(p.best_so_far, 4)}</>}
+          </span>
+        )}
+        {p.history_size != null && <span className="muted small">· knew {p.history_size} earlier trials</span>}
+      </div>
+      <div style={{ marginTop: 6 }}>
+        {p.changes?.length ? (
+          <ul style={{ margin: "4px 0 0 18px", padding: 0 }}>
+            {p.base_trial && <li className="muted">starting from <RunLink id={p.base_trial} /> ({fmtNum(p.base_objective, 4)})</li>}
+            {p.changes.map((c: string, i: number) => <li key={i}>{c}</li>)}
+          </ul>
+        ) : (
+          <span className="muted">{p.explanation}</span>
+        )}
+      </div>
+      {p.relevance && (
+        <div className="muted small" style={{ marginTop: 6 }}>
+          what the model thinks matters: {Object.entries(p.relevance).slice(0, 5).map(([k, v]: any) => `${k} ${Math.round(v * 100)} %`).join(" · ")}
+        </div>
+      )}
     </div>
   );
 }

@@ -100,6 +100,8 @@ export default function SweepDetail() {
             { key: "status", label: "Status", sort: (t: any) => t.status, render: (t: any) => <Status s={t.status} /> },
             { key: "obj", label: `${s.metric} (best)`, num: true, sort: (t: any) => t.objective, render: (t: any) => fmtNum(t.objective) },
             { key: "final", label: "final", num: true, sort: (t: any) => t.final, render: (t: any) => fmtNum(t.final) },
+            { key: "pred", label: "Predicted", num: true, sort: (t: any) => t.proposal?.pred_mean, render: (t: any) => (t.proposal?.pred_mean != null ? <span title={`${fmtNum(t.proposal.pred_low, 4)} – ${fmtNum(t.proposal.pred_high, 4)}`}>{fmtNum(t.proposal.pred_mean, 4)}</span> : "–") },
+            { key: "why", label: "Why", render: (t: any) => <span className="muted small" title={t.proposal?.explanation} style={{ display: "inline-block", maxWidth: 280, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{t.proposal?.changes?.join("; ") || t.proposal?.explanation || "–"}</span> },
             ...tunable.map((k) => ({ key: `p-${k}`, label: k, num: true, sort: (t: any) => t.params[k], render: (t: any) => fmtNum(t.params[k], 3) })),
             { key: "dur", label: "Duration", num: true, sort: (t: any) => (t.ended ?? 0) - t.created, render: (t: any) => fmtDuration(t.ended ? t.ended - t.created : null) },
           ]}
