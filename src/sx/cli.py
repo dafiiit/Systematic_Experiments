@@ -266,6 +266,31 @@ def _print_report(r: dict) -> None:
             print(f"  ⚠ {f['text']}")
 
 
+def cmd_ablate(a: argparse.Namespace) -> None:
+    from .ablation import ablation_report, fidelity_agreement, format_report
+
+    store = _store()
+    abl = [s for s in store.list_sweeps() if (s.get("options") or {}).get("ablation")]
+    if a.ab_cmd == "ls":
+        _table([[s["id"], s.get("name"), s.get("group") or "", s.get("status"), _ago(s.get("created"))] for s in abl],
+               ["id", "name", "group", "state", "created"])
+        return
+    if a.ab_cmd == "ladder":
+        reps = [ablation_report(store, s["id"]) for s in sorted(abl, key=lambda s: s["created"]) if s.get("group") == a.group]
+        out = {"rungs": reps, "fidelity": fidelity_agreement(reps)}
+        if a.json:
+            print(json.dumps(out, indent=2, default=str))
+            return
+        for r in reps:
+            print(format_report(r) + "\n")
+        for f in out["fidelity"]:
+            rho = "-" if f["spearman"] is None else f"{f['spearman']:+.2f}"
+            print(f"{f['from']} → {f['to']}: Spearman {rho} over {f['n']} variants, same best: {f['same_best']}")
+        return
+    rep = ablation_report(store, store.resolve_sweep(a.sweep))
+    print(json.dumps(rep, indent=2, default=str) if a.json else format_report(rep))
+
+
 def cmd_promote(a: argparse.Namespace) -> None:
     from .launch import promote
 
@@ -447,6 +472,17 @@ def main(argv: list[str] | None = None) -> None:
     x.add_argument("--json", action="store_true")
     ss.add_parser("ls")
     s.set_defaults(fn=cmd_sweep)
+
+    s = sub.add_parser("ablate", help="A/B tests: paired multi-seed comparisons of variants (run them from Python: sx.ablation)")
+    ss = s.add_subparsers(dest="ab_cmd", required=True)
+    x = ss.add_parser("report")
+    x.add_argument("sweep")
+    x.add_argument("--json", action="store_true")
+    x = ss.add_parser("ladder", help="all rungs of a successive-halving ladder and how well short budgets predicted long ones")
+    x.add_argument("group")
+    x.add_argument("--json", action="store_true")
+    ss.add_parser("ls")
+    s.set_defaults(fn=cmd_ablate)
 
     s = sub.add_parser("promote", help="trial → candidate: re-run a config over several seeds")
     s.add_argument("run")
