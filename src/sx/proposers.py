@@ -86,17 +86,36 @@ class Encoder:
         self.space = {k: p for k, p in space.items() if p["type"] != "fixed"}
         self.slices: dict[str, tuple[int, int]] = {}
         i = 0
+        self.arch_keys = [k for k, p in self.space.items() if p["type"] == "arch"]
         for k, p in self.space.items():
-            w = len(p["values"]) if p["type"] == "choice" else 1
+            if p["type"] == "arch":
+                from .arch import FEATURE_NAMES
+
+                w = len(FEATURE_NAMES)
+            else:
+                w = len(p["values"]) if p["type"] == "choice" else 1
             self.slices[k] = (i, i + w)
             i += w
         self.dim = i
 
-    def encode(self, params: dict) -> list[float] | None:
+    def encode(self, params: dict, only: str | None = None) -> list[float] | None:
         out = [0.0] * self.dim
         for k, p in self.space.items():
+            if only is not None and k != only:
+                continue
             v = params.get(k)
             a, b = self.slices[k]
+            if p["type"] == "arch":
+                if not isinstance(v, dict) or not v.get("blocks"):
+                    return None
+                from .arch import features
+
+                out[a:b] = features(v)
+                continue
+            if v is None and p.get("when"):  # inactive conditional parameter: neutral position
+                if p["type"] != "choice":
+                    out[a] = 0.5
+                continue
             if p["type"] == "choice":
                 if v not in p["values"]:
                     return None
@@ -115,6 +134,8 @@ class Encoder:
         params = {}
         for k, p in self.space.items():
             a, b = self.slices[k]
+            if p["type"] == "arch":
+                continue  # genomes are not decoded from features; candidates carry them
             if p["type"] == "choice":
                 seg = list(x[a:b])
                 params[k] = p["values"][seg.index(max(seg))]
@@ -133,13 +154,26 @@ class Encoder:
         return params
 
     def snap(self, x: list[float]) -> list[float]:
-        return self.encode(self.decode(x)) or x
+        if not self.arch_keys:
+            return self.encode(self.decode(x)) or x
+        d = self.decode(x)
+        out = list(x)
+        for k, p in self.space.items():
+            if p["type"] == "arch":
+                continue
+            a, b = self.slices[k]
+            out[a:b] = (self.encode({k: d[k]} | {o: None for o in self.space if o != k}, only=k) or x)[a:b]
+        return out
 
     def names(self) -> list[str]:
         out = []
         for k, p in self.space.items():
             if p["type"] == "choice":
                 out += [f"{k}={v}" for v in p["values"]]
+            elif p["type"] == "arch":
+                from .arch import FEATURE_NAMES
+
+                out += [f"{k}.{n}" for n in FEATURE_NAMES]
             else:
                 out.append(k)
         return out
@@ -170,6 +204,8 @@ def propose_tpe(ctx: Context) -> tuple[dict, dict]:
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     dists = {}
     for k, p in ctx.free.items():
+        if p["type"] == "arch":
+            continue  # TPE has no genome distribution: arch is mutated from the best trial below
         if p["type"] == "float":
             dists[k] = D.FloatDistribution(p["low"], p["high"], log=p["log"])
         elif p["type"] == "int":
@@ -192,7 +228,23 @@ def propose_tpe(ctx: Context) -> tuple[dict, dict]:
         study.add_trial(optuna.trial.create_trial(params=params, distributions=dists, value=h.get("objective"), state=state))
         used += 1
     tr = study.ask(dists)
-    return dict(tr.params), {"method": "tpe", "history": used, "explanation": f"TPE density ratio over {used} trials"}
+    params = dict(tr.params)
+    info = {"method": "tpe", "history": used, "explanation": f"TPE density ratio over {used} trials"}
+    for k, p in ctx.free.items():
+        if p["type"] != "arch":
+            continue
+        from . import arch
+        from .sweep import _sample
+
+        best = ctx.best()
+        g = best["params"].get(k) if best else None
+        if isinstance(g, dict) and len(ctx.good) >= ctx.n_init:
+            m = arch.random_mutation(g, ctx.rng, p.get("max_params"))
+            params[k] = m[0] if m else g
+            info.setdefault("changes", []).append(f"{k}: {m[1] if m else 'unchanged'} (mutation of {best['id']})")
+        else:
+            params[k] = _sample(p, ctx.rng)
+    return params, info
 
 
 # ------------------------------------------------------------- Gaussian process
@@ -304,7 +356,39 @@ def _gp_data(ctx: Context, enc: Encoder) -> tuple[Any, Any, Callable, Callable]:
     return np.array(X, dtype=float), np.array(y, dtype=float), fwd, inv
 
 
-def _candidates(ctx: Context, enc: Encoder, X: Any, y: Any, n_random: int = 2000, n_local: int = 400) -> Any:
+def _arch_pool(ctx: Context, key: str, n: int = 160) -> list[dict]:
+    """Candidate genomes for an arch parameter: edits suggested by the best trial's
+    findings, random mutations of the best trials, and fresh random genomes."""
+    from . import arch
+
+    p = ctx.space[key]
+    budget = p.get("max_params")
+    good = sorted(ctx.good, key=lambda h: h["objective"], reverse=ctx.mode == "max")
+    parents = [h for h in good if isinstance(h["params"].get(key), dict)][:5]
+    pool: list[dict] = []
+    if parents:
+        fd = _findings(ctx.store, parents[0]["id"])
+        g = parents[0]["params"][key]
+        for g2, _ in arch.edits_from_findings(g, fd.get("findings") or []):
+            g2 = arch.fit_budget(g2, budget) if budget else g2
+            if g2:
+                pool.append(g2)
+    for j, h in enumerate(parents):
+        g0 = h["params"][key]
+        for _ in range(max(4, n // (2 * (j + 1)) // max(1, len(parents)))):
+            g = g0
+            for _ in range(ctx.rng.choice([1, 1, 2, 3])):
+                m = arch.random_mutation(g, ctx.rng, budget)
+                g = m[0] if m else g
+            if g != g0:
+                pool.append(g)
+    while len(pool) < n:
+        pool.append(arch.random_genome(ctx.rng, arch.spec_of(p)) if ctx.rng.random() < 0.5 or not p.get("init") else arch.initial(p, ctx.rng))
+    return pool
+
+
+def _candidates(ctx: Context, enc: Encoder, X: Any, y: Any, n_random: int = 2000, n_local: int = 400) -> tuple[Any, list[dict]]:
+    """Candidate points (rows of C) and, per row, the genomes of any arch parameters."""
     np = _np()
     r = np.random.default_rng(ctx.rng.randrange(2**31))
     C = [enc.snap(list(r.uniform(0, 1, enc.dim))) for _ in range(n_random)]
@@ -314,12 +398,26 @@ def _candidates(ctx: Context, enc: Encoder, X: Any, y: Any, n_random: int = 2000
             for s in (0.05, 0.15):
                 for _ in range(n_local // 10):
                     C.append(enc.snap(list(np.clip(X[i] + r.normal(0, s, enc.dim), 0, 1))))
+    G: list[dict] = [{} for _ in C]
+    if enc.arch_keys:
+        from .arch import features
+
+        pools = {k: _arch_pool(ctx, k) for k in enc.arch_keys}
+        feats = {k: [features(g) for g in pools[k]] for k in enc.arch_keys}
+        for j in range(len(C)):
+            for k in enc.arch_keys:
+                q = int(r.integers(len(pools[k])))
+                a, b = enc.slices[k]
+                C[j][a:b] = feats[k][q]
+                G[j][k] = pools[k][q]
     C = np.array(C, dtype=float)
     if len(X):
         # drop points that were already evaluated
         dmin = np.sqrt(((C[:, None, :] - X[None, :, :]) ** 2).sum(-1)).min(1)
-        C = C[dmin > 1e-6] if (dmin > 1e-6).any() else C
-    return C
+        keep = dmin > 1e-6
+        if keep.any():
+            C, G = C[keep], [g for g, k in zip(G, keep) if k]
+    return C, G
 
 
 def _relevance(gp: GP, enc: Encoder) -> dict:
@@ -337,10 +435,11 @@ def _gp_propose(ctx: Context, method: str) -> tuple[dict, dict]:
         return p, {"method": method, "explanation": f"initial design: random until {max(2, ctx.n_init)} successful trials"}
     X, y, fwd, inv = _gp_data(ctx, enc)
     gp = GP(X, y, ctx.rng)
-    C = _candidates(ctx, enc, X, gp.y)
+    C, G = _candidates(ctx, enc, X, gp.y)
     best_z = float(gp.y.max())
     if method == "thompson":
-        C = C[np.random.default_rng(ctx.rng.randrange(2**31)).permutation(len(C))[:1200]]
+        perm = np.random.default_rng(ctx.rng.randrange(2**31)).permutation(len(C))[:1200]
+        C, G = C[perm], [G[j] for j in perm]
         mu, cov = gp.predict(C, full_cov=True)
         w, V = np.linalg.eigh((cov + cov.T) / 2)
         f = mu + V @ (np.sqrt(np.maximum(w, 0)) * np.random.default_rng(ctx.rng.randrange(2**31)).normal(size=len(w)))
@@ -365,7 +464,7 @@ def _gp_propose(ctx: Context, method: str) -> tuple[dict, dict]:
         i = int(np.argmax(a))
         mu_i, var_i = mu[i : i + 1], var[i : i + 1]
         acq = float(a[i])
-    params = enc.decode(list(C[i]))
+    params = {**enc.decode(list(C[i])), **G[i]}
     z_mu, z_sd = float(mu_i[0]), float(math.sqrt(max(var_i[0], 0)))
     lo, hi = sorted((inv(gp.to_obj(z_mu - z_sd)), inv(gp.to_obj(z_mu + z_sd))))
     info = {
@@ -380,6 +479,10 @@ def _gp_propose(ctx: Context, method: str) -> tuple[dict, dict]:
         "relevance": _relevance(gp, enc),
         "explanation": why,
     }
+    for k in enc.arch_keys:
+        from .arch import describe
+
+        info.setdefault("changes", []).append(f"{k}: {describe(params[k])}")
     return params, info
 
 
@@ -411,7 +514,11 @@ def _clamp(space: dict, k: str, v: Any) -> Any:
 
 @register("doctor")
 def propose_doctor(ctx: Context) -> tuple[dict, dict]:
-    """Diagnostics-guided local search around the best model.
+    """Findings-guided local search around the best model.
+
+    Reads the best trial's findings (sx.findings: overfitting, plateaus, lr,
+    layer widths …) and applies their suggested changes, mapping each knob to
+    a config key with the options below.
 
     Spec options (``proposer: {doctor: {...}}`` in the sweep spec) say which
     config keys control what::
@@ -421,6 +528,7 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
         dropout: dropout                      # raised when overfitting
         weight_decay: wd                      # raised when overfitting
         lr: lr                                # tuned from update ratios
+        epochs / batch_size / normalization   # optional, more knobs findings may turn
         check: "module:fn"                     # fn(params) -> None or why invalid;
                                               # size knobs are shrunk until it passes
     """
@@ -429,80 +537,103 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
     if best is None or len(ctx.good) < ctx.n_init:
         p, _ = propose_random(ctx)
         return p, {"method": "doctor", "explanation": "initial design: random"}
-    report, series, summary = _diagnosis(ctx.store, best["id"])
     params = dict(best["params"])
     changes: list[str] = []
     space = ctx.space
-    if report:
-        lin = [l for l in report["layers"] if l["type"] == "Linear"]
-        conv = [l for l in report["layers"] if l["type"].startswith("Conv")]
-        # --- conv widths: fit base * growth**i to the suggested widths (log-least-squares)
-        cv = opts.get("conv") or {}
-        if conv and cv.get("base") in params:
-            tgt = [max(1, l.get("suggested_width") or l["width"]) for l in conv]
-            if any(l["suggestion"] != "ok" for l in conv):
-                n = len(tgt)
-                ys = [math.log(t) for t in tgt]
-                if cv.get("growth") in params and n > 1:
-                    xm, ym = (n - 1) / 2, sum(ys) / n
-                    g = sum((i - xm) * (y - ym) for i, y in enumerate(ys)) / sum((i - xm) ** 2 for i in range(n))
-                    params[cv["growth"]] = _clamp(space, cv["growth"], math.exp(g))
-                    base = math.exp(ym - g * xm)
-                else:
-                    base = math.exp(sum(ys) / n)
-                params[cv["base"]] = _clamp(space, cv["base"], base)
-                changes.append("conv widths → " + ", ".join(f"{l['name']}:{l['width']}→{t}" for l, t in zip(conv, tgt) if l["width"] != t))
-        # --- hidden linear widths
-        for key, l in zip(opts.get("linear") or [], lin[:-1]):
-            if key in params and l["suggestion"] != "ok":
-                params[key] = _clamp(space, key, l["suggested_width"])
-                changes.append(f"{key}: {l['width']}→{params[key]} ({l['suggestion']}: {'; '.join(l['reasons'][:1])})")
-        dead = max((l.get("dead_frac") or 0) for l in report["layers"])
-    else:
-        dead = 0.0
-    # --- over/underfitting from the curves
-    tr = (summary.get(opts.get("train_loss", "train/loss")) or {}).get("last")
-    va = (summary.get(opts.get("val_loss", "val/loss")) or {}).get("min")
-    if tr and va and tr > 0:
-        gap = va / tr
-        if gap > float(opts.get("overfit_ratio", 1.5)):
-            for key, f in ((opts.get("dropout"), "+"), (opts.get("weight_decay"), "*")):
-                if key in params and params[key] is not None:
-                    old = params[key]
-                    params[key] = _clamp(space, key, old + 0.1 if f == "+" else old * 3)
-                    if params[key] != old:
-                        changes.append(f"{key}: {_fmt(old)}→{_fmt(params[key])} (val/train loss {gap:.2f}: overfitting)")
-        elif gap < 1.1:
-            for key, f in ((opts.get("dropout"), "-"), (opts.get("weight_decay"), "/")):
-                if key in params and params[key] is not None:
-                    old = params[key]
-                    params[key] = _clamp(space, key, old - 0.1 if f == "-" else old / 3)
-                    if params[key] != old:
-                        changes.append(f"{key}: {_fmt(old)}→{_fmt(params[key])} (val ≈ train loss {gap:.2f}: underfitting, less regularization)")
-    # --- learning rate from update ratios (healthy ≈ 1e-3 per step)
-    lr_key = opts.get("lr")
-    if lr_key in params and series:
-        ratios = sorted(v["update_ratio"] for s in series[len(series) // 3 :] for v in s["layers"].values() if v.get("update_ratio"))
-        if ratios:
-            med = ratios[len(ratios) // 2]
-            if med > 1e-2 or dead > 0.3:
-                old = params[lr_key]
-                params[lr_key] = _clamp(space, lr_key, old * 0.5)
-                changes.append(f"{lr_key}: {_fmt(old)}→{_fmt(params[lr_key])} (median update/weight {med:.1e} per step{', many dead units' if dead > 0.3 else ''})")
-            elif med < 1e-4:
-                old = params[lr_key]
-                params[lr_key] = _clamp(space, lr_key, old * 2)
-                changes.append(f"{lr_key}: {_fmt(old)}→{_fmt(params[lr_key])} (median update/weight {med:.1e} per step: too slow)")
+    fd = _findings(ctx.store, best["id"])
+    fs = fd.get("findings") or []
+    used: list[str] = []
+    # --- architecture genomes: the findings become structural edits (widen, add norm, deepen …)
+    for k, p in ctx.free.items():
+        if p["type"] != "arch" or not isinstance(params.get(k), dict):
+            continue
+        from . import arch
+
+        steps = arch.edits_from_findings(params[k], fs)
+        g = steps[-1][0] if steps else params[k]
+        for _, why in steps:
+            changes.append(f"{k}: {why}")
+        if not steps or g in [h["params"].get(k) for h in ctx.history]:
+            m = arch.random_mutation(g, ctx.rng, p.get("max_params"))
+            if m:
+                g = m[0]
+                changes.append(f"{k}: {m[1]} (exploring: {'no structural finding' if not steps else 'edits already tried'})")
+        if p.get("max_params") and arch.validate(g, p["max_params"]):
+            g2 = arch.fit_budget(g, p["max_params"])
+            if g2 is not None:
+                changes.append(f"{k}: shrunk to fit {p['max_params'] / 1e6:.3g} M parameters")
+                g = g2
+        params[k] = g
+        used += [f["type"] for f in fs if f.get("fix") and any(why.endswith(f["title"]) for _, why in steps)]
+    # --- layer widths, from the layer findings (too narrow / too wide)
+    target = {f["layer"]: f["fix"]["changes"][0]["to"] for f in fs
+              if f["type"] in ("layer_too_narrow", "layer_too_wide") and f.get("fix") and f["fix"]["changes"][0].get("to")}
+    arch = [l for l in fd.get("layers") or [] if not l.get("output")]
+    conv = [l for l in arch if str(l.get("type", "")).startswith("Conv")]
+    lin = [l for l in arch if l.get("type") == "Linear"]
+    cv = opts.get("conv") or {}
+    if conv and cv.get("base") in params and any(l["name"] in target for l in conv):
+        tgt = [max(1, target.get(l["name"], l["width"])) for l in conv]
+        n = len(tgt)
+        ys = [math.log(t) for t in tgt]
+        if cv.get("growth") in params and n > 1:
+            xm, ym = (n - 1) / 2, sum(ys) / n
+            g = sum((i - xm) * (y - ym) for i, y in enumerate(ys)) / sum((i - xm) ** 2 for i in range(n))
+            params[cv["growth"]] = _clamp(space, cv["growth"], math.exp(g))
+            base = math.exp(ym - g * xm)
+        else:
+            base = math.exp(sum(ys) / n)
+        params[cv["base"]] = _clamp(space, cv["base"], base)
+        changes.append("conv widths → " + ", ".join(f"{l['name']}:{l['width']}→{t}" for l, t in zip(conv, tgt) if l["width"] != t))
+        used += [f["type"] for f in fs if f.get("layer") in {l["name"] for l in conv}]
+    for key, l in zip(opts.get("linear") or [], lin):
+        if key in params and l["name"] in target:
+            f = next(f for f in fs if f.get("layer") == l["name"] and f["type"].startswith("layer_too"))
+            params[key] = _clamp(space, key, target[l["name"]])
+            changes.append(f"{key}: {l['width']}→{params[key]} ({f['title']}: {f['explanation'].split(': ', 1)[-1]})")
+            used.append(f["type"])
+    # --- everything else: each finding's suggested changes, worst findings first, one change per knob
+    touched: set[str] = set()
+    for f in fs:
+        for c in (f.get("fix") or {}).get("changes") or []:
+            key = opts.get(c.get("knob"))
+            if not key or key not in params or params[key] is None or key in touched or c.get("knob") in ("width", "config", "seeds"):
+                continue
+            old = params[key]
+            op, by = c.get("op"), c.get("by")
+            if op == "mul" and isinstance(old, (int, float)) and not isinstance(old, bool):
+                new = _clamp(space, key, old * by)
+            elif op == "add" and isinstance(old, (int, float)) and not isinstance(old, bool):
+                new = _clamp(space, key, old + by)
+            elif op == "set" and "to" in c:
+                new = _clamp(space, key, c["to"])
+            elif op == "enable":
+                new = True
+            else:
+                continue
+            if new != old:
+                params[key] = new
+                touched.add(key)
+                changes.append(f"{key}: {_fmt(old)}→{_fmt(new)} ({f['title'].lower()}: {f['explanation']})")
+                used.append(f["type"])
     # --- never repeat a configuration: jitter continuous params a little
     seen = [h["params"] for h in ctx.history]
     jitter = float(opts.get("jitter", 0.1))
     tries = 0
     while (not changes or params in seen) and tries < 20:
         tries += 1
-        k = ctx.rng.choice([k for k, p in ctx.free.items() if p["type"] in ("float", "int")] or list(ctx.free))
+        k = ctx.rng.choice([k for k, p in ctx.free.items() if p["type"] in ("float", "int") and params.get(k) is not None] or list(ctx.free))
         p = space[k]
         if p["type"] == "choice":
             params[k] = ctx.rng.choice(p["values"])
+        elif p["type"] == "arch":
+            from .arch import random_mutation
+
+            m = random_mutation(params[k], ctx.rng, p.get("max_params"))
+            if m:
+                params[k] = m[0]
+        elif params.get(k) is None:
+            continue
         else:
             f = math.exp(ctx.rng.gauss(0, jitter * (1 + tries / 5))) if p.get("log") or p["type"] == "int" else None
             params[k] = _clamp(space, k, params[k] * f if f else params[k] + ctx.rng.gauss(0, jitter * (p["high"] - p["low"])))
@@ -539,6 +670,7 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
         "method": "doctor",
         "base_trial": best["id"],
         "base_objective": best["objective"],
+        "findings_used": sorted(set(used)),
         "changes": changes,
         "explanation": f"from {best['id']}: " + "; ".join(changes),
     }
@@ -564,19 +696,13 @@ def _fmt(v: Any) -> str:
     return f"{v:.3g}" if isinstance(v, float) else str(v)
 
 
-def _diagnosis(store: Any, run_id: str) -> tuple[dict | None, list, dict]:
+def _findings(store: Any, run_id: str) -> dict:
+    """The base trial's findings (sx.findings), computed on demand."""
     if store is None:
-        return None, [], {}
-    from .diagnostics import read_layer_series
+        return {}
+    from .findings import load
 
-    d = store.run_dir(run_id)
-    report = None
-    p = d / "layers_report.json"
-    if p.exists():
-        try:
-            report = json.loads(p.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            report = None
-    series = read_layer_series(d / "layers.jsonl")["series"]
-    m = store.load_manifest(run_id) or {}
-    return report, series, m.get("summary") or {}
+    try:
+        return load(store, run_id) or {}
+    except Exception:  # noqa: BLE001 - no findings means a plain local search
+        return {}

@@ -316,6 +316,10 @@ class Run:
             if error:
                 self.m["outcome"]["error"] = error
             self._flush(force=True)
+            if status != "killed":
+                from .findings import on_finish
+
+                on_finish(self)  # findings.json: what went well/badly in this run (never raises)
             if self._orig_streams:
                 sys.stdout, sys.stderr = self._orig_streams
                 self._orig_streams = None

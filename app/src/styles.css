@@ -228,3 +228,6 @@ pre.log {
 .nowrap { white-space: nowrap; }
 .right { text-align: right; }
 .loading { color: var(--text-3); padding: 30px; text-align: center; }
+
+button.link { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; }
+button.link.small { font-size: 12px; }
