@@ -357,6 +357,39 @@ def cmd_serve(a: argparse.Namespace) -> None:
         serve_http(store, host=a.host, port=a.port)
 
 
+def cmd_findings(a: argparse.Namespace) -> None:
+    from . import findings
+
+    store = _store()
+    if a.sweep:
+        sid = store.resolve_sweep(a.sweep)
+        res = findings.sweep_summary(store, sid)
+        if a.json:
+            print(json.dumps(res, indent=2, default=str))
+            return
+        print(f"{sid}: {res['trials']} trials, objective {res['metric']} ({res['mode']})")
+        _table([[t["type"], t["severity"], f"{t['count']}/{res['trials']}", _fmt(t["mean_with"]), _fmt(t["mean_without"]),
+                 _fmt(t["correlation"])] for t in res["types"]], ["finding", "worst", "runs", "mean with", "mean without", "corr"])
+        return
+    ids = [r["id"] for r in store.query_runs(order="created ASC")] if a.all else [store.resolve_run(r) for r in a.runs]
+    for rid in ids:
+        m = store.load_manifest(rid) or {}
+        if m.get("status") in ("running", "queued", "killed"):
+            continue
+        res = findings.compute_for_run(store, rid)
+        if a.json:
+            print(json.dumps(res, indent=2, default=str))
+            continue
+        fs = res["findings"]
+        print(f"{_c(rid, 1)}  [{m.get('status')}]  {len(fs)} finding(s)" + (f"  errors: {res['errors']}" if res.get("errors") else ""))
+        if not a.all or a.verbose:
+            for f in fs:
+                sev = {"bad": 31, "warn": 33, "info": 2}.get(f["severity"], 0)
+                print(f"  {_c(f['severity'].ljust(4), sev)}  {f['title']}: {f['explanation']}")
+                if f.get("fix"):
+                    print(f"        fix: {f['fix']['text']}")
+
+
 def cmd_note(a: argparse.Namespace) -> None:
     store = _store()
     rid = store.resolve_run(a.run)
@@ -484,6 +517,14 @@ def main(argv: list[str] | None = None) -> None:
 
     s = sub.add_parser("reindex", help="rebuild the SQLite index from files")
     s.set_defaults(fn=cmd_reindex)
+
+    s = sub.add_parser("findings", help="(re)compute findings: overfitting, plateaus, init, layers, lr, seeds")
+    s.add_argument("runs", nargs="*")
+    s.add_argument("--all", action="store_true", help="every ended run in the workspace")
+    s.add_argument("--sweep", help="summarize a sweep instead: which findings go with good or bad trials")
+    s.add_argument("-v", "--verbose", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_findings)
 
     s = sub.add_parser("note", help="append a markdown note to a run")
     s.add_argument("run")

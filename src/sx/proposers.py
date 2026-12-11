@@ -411,7 +411,11 @@ def _clamp(space: dict, k: str, v: Any) -> Any:
 
 @register("doctor")
 def propose_doctor(ctx: Context) -> tuple[dict, dict]:
-    """Diagnostics-guided local search around the best model.
+    """Findings-guided local search around the best model.
+
+    Reads the best trial's findings (sx.findings: overfitting, plateaus, lr,
+    layer widths …) and applies their suggested changes, mapping each knob to
+    a config key with the options below.
 
     Spec options (``proposer: {doctor: {...}}`` in the sweep spec) say which
     config keys control what::
@@ -421,6 +425,7 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
         dropout: dropout                      # raised when overfitting
         weight_decay: wd                      # raised when overfitting
         lr: lr                                # tuned from update ratios
+        epochs / batch_size / normalization   # optional, more knobs findings may turn
         check: "module:fn"                     # fn(params) -> None or why invalid;
                                               # size knobs are shrunk until it passes
     """
@@ -429,70 +434,63 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
     if best is None or len(ctx.good) < ctx.n_init:
         p, _ = propose_random(ctx)
         return p, {"method": "doctor", "explanation": "initial design: random"}
-    report, series, summary = _diagnosis(ctx.store, best["id"])
     params = dict(best["params"])
     changes: list[str] = []
     space = ctx.space
-    if report:
-        lin = [l for l in report["layers"] if l["type"] == "Linear"]
-        conv = [l for l in report["layers"] if l["type"].startswith("Conv")]
-        # --- conv widths: fit base * growth**i to the suggested widths (log-least-squares)
-        cv = opts.get("conv") or {}
-        if conv and cv.get("base") in params:
-            tgt = [max(1, l.get("suggested_width") or l["width"]) for l in conv]
-            if any(l["suggestion"] != "ok" for l in conv):
-                n = len(tgt)
-                ys = [math.log(t) for t in tgt]
-                if cv.get("growth") in params and n > 1:
-                    xm, ym = (n - 1) / 2, sum(ys) / n
-                    g = sum((i - xm) * (y - ym) for i, y in enumerate(ys)) / sum((i - xm) ** 2 for i in range(n))
-                    params[cv["growth"]] = _clamp(space, cv["growth"], math.exp(g))
-                    base = math.exp(ym - g * xm)
-                else:
-                    base = math.exp(sum(ys) / n)
-                params[cv["base"]] = _clamp(space, cv["base"], base)
-                changes.append("conv widths → " + ", ".join(f"{l['name']}:{l['width']}→{t}" for l, t in zip(conv, tgt) if l["width"] != t))
-        # --- hidden linear widths
-        for key, l in zip(opts.get("linear") or [], lin[:-1]):
-            if key in params and l["suggestion"] != "ok":
-                params[key] = _clamp(space, key, l["suggested_width"])
-                changes.append(f"{key}: {l['width']}→{params[key]} ({l['suggestion']}: {'; '.join(l['reasons'][:1])})")
-        dead = max((l.get("dead_frac") or 0) for l in report["layers"])
-    else:
-        dead = 0.0
-    # --- over/underfitting from the curves
-    tr = (summary.get(opts.get("train_loss", "train/loss")) or {}).get("last")
-    va = (summary.get(opts.get("val_loss", "val/loss")) or {}).get("min")
-    if tr and va and tr > 0:
-        gap = va / tr
-        if gap > float(opts.get("overfit_ratio", 1.5)):
-            for key, f in ((opts.get("dropout"), "+"), (opts.get("weight_decay"), "*")):
-                if key in params and params[key] is not None:
-                    old = params[key]
-                    params[key] = _clamp(space, key, old + 0.1 if f == "+" else old * 3)
-                    if params[key] != old:
-                        changes.append(f"{key}: {_fmt(old)}→{_fmt(params[key])} (val/train loss {gap:.2f}: overfitting)")
-        elif gap < 1.1:
-            for key, f in ((opts.get("dropout"), "-"), (opts.get("weight_decay"), "/")):
-                if key in params and params[key] is not None:
-                    old = params[key]
-                    params[key] = _clamp(space, key, old - 0.1 if f == "-" else old / 3)
-                    if params[key] != old:
-                        changes.append(f"{key}: {_fmt(old)}→{_fmt(params[key])} (val ≈ train loss {gap:.2f}: underfitting, less regularization)")
-    # --- learning rate from update ratios (healthy ≈ 1e-3 per step)
-    lr_key = opts.get("lr")
-    if lr_key in params and series:
-        ratios = sorted(v["update_ratio"] for s in series[len(series) // 3 :] for v in s["layers"].values() if v.get("update_ratio"))
-        if ratios:
-            med = ratios[len(ratios) // 2]
-            if med > 1e-2 or dead > 0.3:
-                old = params[lr_key]
-                params[lr_key] = _clamp(space, lr_key, old * 0.5)
-                changes.append(f"{lr_key}: {_fmt(old)}→{_fmt(params[lr_key])} (median update/weight {med:.1e} per step{', many dead units' if dead > 0.3 else ''})")
-            elif med < 1e-4:
-                old = params[lr_key]
-                params[lr_key] = _clamp(space, lr_key, old * 2)
-                changes.append(f"{lr_key}: {_fmt(old)}→{_fmt(params[lr_key])} (median update/weight {med:.1e} per step: too slow)")
+    fd = _findings(ctx.store, best["id"])
+    fs = fd.get("findings") or []
+    used: list[str] = []
+    # --- layer widths, from the layer findings (too narrow / too wide)
+    target = {f["layer"]: f["fix"]["changes"][0]["to"] for f in fs
+              if f["type"] in ("layer_too_narrow", "layer_too_wide") and f.get("fix") and f["fix"]["changes"][0].get("to")}
+    arch = [l for l in fd.get("layers") or [] if not l.get("output")]
+    conv = [l for l in arch if str(l.get("type", "")).startswith("Conv")]
+    lin = [l for l in arch if l.get("type") == "Linear"]
+    cv = opts.get("conv") or {}
+    if conv and cv.get("base") in params and any(l["name"] in target for l in conv):
+        tgt = [max(1, target.get(l["name"], l["width"])) for l in conv]
+        n = len(tgt)
+        ys = [math.log(t) for t in tgt]
+        if cv.get("growth") in params and n > 1:
+            xm, ym = (n - 1) / 2, sum(ys) / n
+            g = sum((i - xm) * (y - ym) for i, y in enumerate(ys)) / sum((i - xm) ** 2 for i in range(n))
+            params[cv["growth"]] = _clamp(space, cv["growth"], math.exp(g))
+            base = math.exp(ym - g * xm)
+        else:
+            base = math.exp(sum(ys) / n)
+        params[cv["base"]] = _clamp(space, cv["base"], base)
+        changes.append("conv widths → " + ", ".join(f"{l['name']}:{l['width']}→{t}" for l, t in zip(conv, tgt) if l["width"] != t))
+        used += [f["type"] for f in fs if f.get("layer") in {l["name"] for l in conv}]
+    for key, l in zip(opts.get("linear") or [], lin):
+        if key in params and l["name"] in target:
+            f = next(f for f in fs if f.get("layer") == l["name"] and f["type"].startswith("layer_too"))
+            params[key] = _clamp(space, key, target[l["name"]])
+            changes.append(f"{key}: {l['width']}→{params[key]} ({f['title']}: {f['explanation'].split(': ', 1)[-1]})")
+            used.append(f["type"])
+    # --- everything else: each finding's suggested changes, worst findings first, one change per knob
+    touched: set[str] = set()
+    for f in fs:
+        for c in (f.get("fix") or {}).get("changes") or []:
+            key = opts.get(c.get("knob"))
+            if not key or key not in params or params[key] is None or key in touched or c.get("knob") in ("width", "config", "seeds"):
+                continue
+            old = params[key]
+            op, by = c.get("op"), c.get("by")
+            if op == "mul" and isinstance(old, (int, float)) and not isinstance(old, bool):
+                new = _clamp(space, key, old * by)
+            elif op == "add" and isinstance(old, (int, float)) and not isinstance(old, bool):
+                new = _clamp(space, key, old + by)
+            elif op == "set" and "to" in c:
+                new = _clamp(space, key, c["to"])
+            elif op == "enable":
+                new = True
+            else:
+                continue
+            if new != old:
+                params[key] = new
+                touched.add(key)
+                changes.append(f"{key}: {_fmt(old)}→{_fmt(new)} ({f['title'].lower()}: {f['explanation']})")
+                used.append(f["type"])
     # --- never repeat a configuration: jitter continuous params a little
     seen = [h["params"] for h in ctx.history]
     jitter = float(opts.get("jitter", 0.1))
@@ -539,6 +537,7 @@ def propose_doctor(ctx: Context) -> tuple[dict, dict]:
         "method": "doctor",
         "base_trial": best["id"],
         "base_objective": best["objective"],
+        "findings_used": sorted(set(used)),
         "changes": changes,
         "explanation": f"from {best['id']}: " + "; ".join(changes),
     }
@@ -564,19 +563,13 @@ def _fmt(v: Any) -> str:
     return f"{v:.3g}" if isinstance(v, float) else str(v)
 
 
-def _diagnosis(store: Any, run_id: str) -> tuple[dict | None, list, dict]:
+def _findings(store: Any, run_id: str) -> dict:
+    """The base trial's findings (sx.findings), computed on demand."""
     if store is None:
-        return None, [], {}
-    from .diagnostics import read_layer_series
+        return {}
+    from .findings import load
 
-    d = store.run_dir(run_id)
-    report = None
-    p = d / "layers_report.json"
-    if p.exists():
-        try:
-            report = json.loads(p.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            report = None
-    series = read_layer_series(d / "layers.jsonl")["series"]
-    m = store.load_manifest(run_id) or {}
-    return report, series, m.get("summary") or {}
+    try:
+        return load(store, run_id) or {}
+    except Exception:  # noqa: BLE001 - no findings means a plain local search
+        return {}

@@ -391,6 +391,23 @@ def run_layers(api: Api, q: dict, body: Any, rid: str) -> dict:
     return {"meta": data["meta"], "series": series, "report": report}
 
 
+@route("GET", "/api/runs/{rid}/findings")
+def run_findings(api: Api, q: dict, body: Any, rid: str) -> dict:
+    from . import findings
+
+    rid = api.store.resolve_run(rid)
+    if q.get("recompute"):
+        return findings.compute_for_run(api.store, rid)
+    return findings.load(api.store, rid) or {"findings": []}
+
+
+@route("GET", "/api/sweeps/{sid}/findings")
+def sweep_findings(api: Api, q: dict, body: Any, sid: str) -> dict:
+    from .findings import sweep_summary
+
+    return sweep_summary(api.store, api.store.resolve_sweep(sid))
+
+
 @route("GET", "/api/jobs")
 def jobs_list(api: Api, q: dict, body: Any) -> dict:
     from .jobs import list_jobs
