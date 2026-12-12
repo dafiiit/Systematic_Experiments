@@ -227,6 +227,12 @@ class Run:
         return torch.device(dev)
 
     # ------------------------------------------------------------ checkpoints
+    def log_samples(self, loss: Any, **kw: Any) -> Path:
+        """Per-sample losses (and inputs / predictions / targets) of an evaluation split; see ``sx.samples``."""
+        from . import samples
+
+        return samples.save(self.store, self.id, loss, **kw)
+
     def checkpoint(self, step: int, model: Any = None, optimizer: Any = None, scheduler: Any = None, *, metric: float | None = None, **objects: Any) -> Path:
         """Save resumable state (weights, optimizer, scheduler, RNG) at ``step``.
 
@@ -663,6 +669,14 @@ def _require() -> Run:
 
 def log(data: Mapping[str, Any] | None = None, step: int | None = None, **kwargs: Any) -> None:
     _require().log(data, step, **kwargs)
+
+
+def log_samples(loss: Any, **kw: Any) -> Path:
+    """Per-sample results of the active run (see ``sx.samples``): which inputs it gets most wrong."""
+    run = current()
+    if run is None:
+        raise RuntimeError("sx.log_samples() needs an active run (sx.init)")
+    return run.log_samples(loss, **kw)
 
 
 def checkpoint(step: int, model: Any = None, optimizer: Any = None, scheduler: Any = None, **kw: Any) -> Path:

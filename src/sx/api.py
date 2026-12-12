@@ -260,7 +260,8 @@ def get_run(api: Api, q: dict, body: Any, rid: str) -> dict:
         except FileNotFoundError:
             pass
     m["files"] = {"layers": (d / "layers.jsonl").exists() or (d / "layers_report.json").exists(),
-                  "arch": '"blocks"' in json.dumps(m.get("config") or {})}
+                  "arch": '"blocks"' in json.dumps(m.get("config") or {}),
+                  "samples": (d / "samples").is_dir()}
     return {
         "manifest": m,
         "notes": (d / "notes.md").read_text(encoding="utf-8") if (d / "notes.md").exists() else "",
@@ -400,6 +401,19 @@ def run_findings(api: Api, q: dict, body: Any, rid: str) -> dict:
     if q.get("recompute"):
         return findings.compute_for_run(api.store, rid)
     return findings.load(api.store, rid) or {"findings": []}
+
+
+@route("GET", "/api/runs/{rid}/samples")
+def run_samples(api: Api, q: dict, body: Any, rid: str) -> dict:
+    """Per-sample results: loss distribution and the worst (or best, ...) samples with their inputs."""
+    from . import samples
+
+    def one(k: str, d: str | None = None) -> str | None:
+        v = q.get(k, d)
+        return v[0] if isinstance(v, list) else v
+
+    return samples.view(api.store, api.store.resolve_run(rid), split=one("split", "val"), order=one("order", "worst"),
+                        n=int(one("n", "24")), offset=int(one("offset", "0")), vs=one("vs") or None)
 
 
 @route("GET", "/api/runs/{rid}/arch")

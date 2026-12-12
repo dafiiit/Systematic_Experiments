@@ -7,8 +7,9 @@ import { fmtBytes, fmtDate, fmtDuration, fmtNum, runDuration } from "../fmt";
 import Layers from "../components/Layers";
 import { RunFindings } from "../components/Findings";
 import Architecture from "../components/Architecture";
+import Samples from "../components/Samples";
 
-type Tab = "metrics" | "arch" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
+type Tab = "metrics" | "samples" | "arch" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
 
 export default function RunDetail() {
   const { id } = useParams();
@@ -107,6 +108,7 @@ export default function RunDetail() {
         onChange={setTab}
         tabs={[
           { id: "metrics", label: "Metrics", count: data.metric_keys.length },
+          { id: "samples", label: "Samples", hidden: !m.files?.samples },
           { id: "arch", label: "Architecture", hidden: !m.files?.arch },
           { id: "layers", label: "Layers", hidden: !m.files?.layers },
           { id: "config", label: "Config" },
@@ -120,6 +122,7 @@ export default function RunDetail() {
         ]}
       />
       {tab === "metrics" && <Metrics runId={m.id} live={live} />}
+      {tab === "samples" && <Samples runId={m.id} />}
       {tab === "arch" && <Architecture runId={m.id} />}
       {tab === "layers" && <Layers runId={m.id} live={live} />}
       {tab === "config" && <ConfigView config={m.config} />}
