@@ -1,7 +1,8 @@
+import { useState } from "react";
 import { useApi } from "../api";
 import { fmtNum } from "../fmt";
 import { SeverityChip } from "./Findings";
-import { DataTable, Loading, RunLink } from "./ui";
+import { DataTable, Loading, RunLink, Seg } from "./ui";
 
 const TYPE_COLORS: Record<string, string> = {
   conv: "#4C78A8", res: "#F58518", sep: "#54A24B", se: "#B279A2", pool: "#9a9a92",
@@ -24,7 +25,8 @@ function settings(b: any): string {
 export default function Architecture({ runId }: { runId: string }) {
   const { data } = useApi<any>(`/api/runs/${runId}/arch`);
   if (!data) return <Loading />;
-  if (!data.genome) return <div className="muted">This run's config has no architecture genome.</div>;
+  if (!data.genome && data.modules) return <ModuleTree data={data} />;
+  if (!data.genome) return <div className="muted">No architecture recorded for this run. sx records the model on its first <span className="mono">sx.checkpoint(step, model)</span>; <span className="mono">sx.log_model(model, example_input)</span> also records output shapes.</div>;
   const total = data.params || 1;
   const maxP = Math.max(...data.blocks.map((r: any) => r.params), data.out_params, 1);
   return (
@@ -82,6 +84,55 @@ export default function Architecture({ runId }: { runId: string }) {
                 </span>
               ),
             },
+          ]}
+        />
+      </div>
+    </div>
+  );
+}
+
+/** Any torch model: the module tree recorded at the first checkpoint (or with sx.log_model). */
+function ModuleTree({ data }: { data: any }) {
+  const maxDepth = Math.max(...data.modules.map((m: any) => m.depth));
+  const [depth, setDepth] = useState<string>(String(Math.min(2, maxDepth)));
+  const total = data.params || 1;
+  const d = depth === "all" ? Infinity : Number(depth);
+  const rows = data.modules.filter((m: any) => m.depth > 0 && m.depth <= d);
+  const hasShapes = rows.some((m: any) => m.shape);
+  const depthOpts = [...Array(Math.min(maxDepth, 4)).keys()].map((i) => ({ id: String(i + 1), label: `Depth ${i + 1}` }));
+  return (
+    <div>
+      <div className="panel" style={{ marginBottom: 14 }}>
+        <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+          <h3 style={{ margin: 0 }}>Architecture</h3>
+          <span className="mono">{data.type}</span>
+          <span className="muted small">{fmtNum(data.params / 1e6, 3)} M parameters ({fmtNum(data.trainable / 1e6, 3)} M trainable)
+            {data.input_shape ? ` · input ${data.input_shape.join(" × ")}` : ""} · {data.modules.length - 1} modules</span>
+        </div>
+        <div className="row" style={{ marginTop: 8, gap: 10 }}>
+          <Seg options={[...depthOpts, ...(maxDepth > 4 ? [] : []), { id: "all", label: "All" }]} value={depth} onChange={setDepth} />
+          {!hasShapes && <span className="muted small">Output shapes: call <span className="mono">sx.log_model(model, example_input)</span>.</span>}
+        </div>
+      </div>
+      <div className="panel flush">
+        <DataTable
+          rows={rows}
+          rowKey={(r: any) => r.name}
+          cols={[
+            { key: "name", label: "Module", render: (r: any) => <span className="mono" style={{ paddingLeft: 14 * (r.depth - 1) }}>{r.name.split(".").pop()}<span className="muted small"> {r.depth > 1 ? r.name : ""}</span></span> },
+            { key: "type", label: "Type", render: (r: any) => <span className="chip" style={{ background: r.leaf ? undefined : "transparent" }}>{r.type}</span> },
+            { key: "extra", label: "Settings", render: (r: any) => <span className="muted small mono">{r.extra}</span> },
+            ...(hasShapes ? [{ key: "shape", label: "Output", render: (r: any) => <span className="mono">{r.shape ? r.shape.join(" × ") : "–"}</span> }] : []),
+            { key: "params", label: "Params", num: true, sort: (r: any) => r.params, render: (r: any) => fmtNum(r.params, 3) },
+            { key: "share", label: "Share", num: true, sort: (r: any) => r.params, render: (r: any) => (
+              <span className="row" style={{ gap: 4, justifyContent: "flex-end" }}>
+                <span style={{ display: "inline-block", width: 50 * (r.params / total), height: 6, background: "#4C78A8", borderRadius: 2 }} />
+                {`${Math.round((100 * r.params) / total)} %`}
+              </span>) },
+            { key: "f", label: "Findings", render: (r: any) => (
+              <span className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                {r.findings.map((f: any, j: number) => <span key={j} className="row" style={{ gap: 3 }} title={f.layer}><SeverityChip s={f.severity} /><span className="small">{f.title}</span></span>)}
+              </span>) },
           ]}
         />
       </div>

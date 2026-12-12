@@ -1,10 +1,12 @@
 import { Link, useNavigate } from "react-router-dom";
 import { useApi } from "../api";
+import { useDataset } from "../dataset";
 import { fmtAgo, fmtBytes, fmtNum, runDuration, fmtDuration } from "../fmt";
 import { DataTable, Empty, ErrorBox, Level, Loading, RunLink, Stat, Status } from "../components/ui";
 
 export default function Overview() {
-  const { data, error } = useApi<any>("/api/overview", 4000);
+  const [ds] = useDataset();
+  const { data, error } = useApi<any>(`/api/overview${ds ? `?dataset=${encodeURIComponent(ds)}` : ""}`, 4000);
   const nav = useNavigate();
   if (error) return <div className="page"><ErrorBox error={error} /></div>;
   if (!data) return <Loading />;

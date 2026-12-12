@@ -1,5 +1,6 @@
 import { HashRouter, NavLink, Route, Routes } from "react-router-dom";
 import { isTauri, useApi } from "./api";
+import { useDataset } from "./dataset";
 import BenchmarkDetail from "./pages/BenchmarkDetail";
 import Benchmarks from "./pages/Benchmarks";
 import Compare from "./pages/Compare";
@@ -33,6 +34,8 @@ function Icon({ d }: { d: string }) {
 
 function Sidebar() {
   const { data } = useApi<any>("/api/info");
+  const { data: bs } = useApi<any>("/api/benchmarks", 30000);
+  const [ds, setDs] = useDataset();
   return (
     <aside className="sidebar">
       <div className="brand">
@@ -41,6 +44,13 @@ function Sidebar() {
           Systematic
           <small>Experiments</small>
         </div>
+      </div>
+      <div className="dataset-pick">
+        <div className="nav-section" style={{ margin: "0 0 4px" }}>Dataset</div>
+        <select value={ds} onChange={(e) => setDs(e.target.value)}>
+          <option value="">All datasets</option>
+          {(bs?.benchmarks ?? []).map((b: any) => <option key={b.id} value={b.id}>{b.id}</option>)}
+        </select>
       </div>
       <nav className="nav">
         <NavLink to="/" end>
@@ -55,9 +65,9 @@ function Sidebar() {
           <Icon d={I.sweep} />
           Sweeps
         </NavLink>
-        <NavLink to="/benchmarks">
+        <NavLink to={ds ? `/benchmarks/${ds}` : "/benchmarks"} end={!ds}>
           <Icon d={I.bench} />
-          Benchmarks
+          {ds ? "Dataset & knowledge" : "Datasets"}
         </NavLink>
         <NavLink to="/devices">
           <Icon d={I.device} />

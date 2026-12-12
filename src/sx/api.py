@@ -186,7 +186,8 @@ def switch_workspace(api: Api, q: dict, body: Any) -> dict:
 
 @route("GET", "/api/overview")
 def overview(api: Api, q: dict, body: Any) -> dict:
-    runs = api.store.query_runs()
+    ds = q.get("dataset")
+    runs = api.store.query_runs("benchmark=?", (ds,)) if ds else api.store.query_runs()
     api.refresh_stale(runs)
     status: dict[str, int] = {}
     kinds: dict[str, int] = {}
@@ -195,6 +196,8 @@ def overview(api: Api, q: dict, body: Any) -> dict:
         kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
     benches = []
     for b in list_benchmarks(api.store):
+        if ds and b["id"] != ds:
+            continue
         try:
             res = bench_results(api.store, b["id"])
             top = res["groups"][0] if res["groups"] else None
@@ -203,12 +206,12 @@ def overview(api: Api, q: dict, body: Any) -> dict:
             benches.append({"id": b["id"], "metric": b.get("metric")})
     devices = [read_json(p) for p in sorted((api.store.root / "devices").glob("*.json"))]
     return {
-        "counts": {"runs": len(runs), "status": status, "kinds": kinds, "sweeps": len(api.store.list_sweeps()),
+        "counts": {"runs": len(runs), "status": status, "kinds": kinds, "sweeps": len(sweeps(api, {"dataset": ds} if ds else {}, None)["sweeps"]),
                    "evals": len(api.store.list_evals()), "checkpoints_bytes": _ckpt_bytes(api.store)},
         "running": [_light(r) for r in runs if r["status"] == "running"][:20],
         "recent": [_light(r) for r in runs[:12]],
         "benchmarks": benches,
-        "sweeps": api.store.list_sweeps()[:8],
+        "sweeps": [s for s in sweeps(api, {"dataset": ds} if ds else {}, None)["sweeps"]][:8],
         "devices": devices,
     }
 
@@ -260,7 +263,7 @@ def get_run(api: Api, q: dict, body: Any, rid: str) -> dict:
         except FileNotFoundError:
             pass
     m["files"] = {"layers": (d / "layers.jsonl").exists() or (d / "layers_report.json").exists(),
-                  "arch": '"blocks"' in json.dumps(m.get("config") or {}),
+                  "arch": _find_genome(m.get("config") or {}) is not None or (d / "model.json").exists(),
                   "samples": (d / "samples").is_dir()}
     return {
         "manifest": m,
@@ -416,27 +419,51 @@ def run_samples(api: Api, q: dict, body: Any, rid: str) -> dict:
                         n=int(one("n", "24")), offset=int(one("offset", "0")), vs=one("vs") or None)
 
 
+def _find_genome(d: Any, path: str = "") -> tuple[str, dict] | None:
+    """The first config value that is an architecture genome (a dict with a list of typed blocks)."""
+    if isinstance(d, dict):
+        if isinstance(d.get("blocks"), list) and d["blocks"] and all(isinstance(b, dict) and "t" in b for b in d["blocks"]):
+            return path, d
+        for k, v in d.items():
+            r = _find_genome(v, f"{path}.{k}" if path else k)
+            if r:
+                return r
+    return None
+
+
+def _module_view(api: Api, rid: str, m: dict) -> dict:
+    """Architecture tab for runs without a genome: the recorded module tree, with findings per module."""
+    from . import findings, modelinfo
+
+    info = modelinfo.load(api.store, rid)
+    if not info:
+        return {"genome": None, "modules": None}
+    fd = findings.load(api.store, rid, compute_missing=False) or {"findings": []}
+    names = [r["name"] for r in info["modules"]]
+    per: dict[str, list] = {}
+    for f in fd["findings"]:
+        layer = f.get("layer") or ""
+        if not layer:
+            continue
+        hit = max((n for n in names if n and (layer == n or layer.endswith("." + n) or layer.startswith(n + ".") or n.endswith("." + layer) or n == layer)), key=len, default=None)
+        if hit is not None:
+            per.setdefault(hit, []).append({"type": f["type"], "severity": f["severity"], "title": f["title"], "layer": layer})
+    for r in info["modules"]:
+        r["findings"] = per.get(r["name"], [])
+    return {"genome": None, **info}
+
+
 @route("GET", "/api/runs/{rid}/arch")
 def run_arch(api: Api, q: dict, body: Any, rid: str) -> dict:
-    """The run's architecture genome (any config value that is one), analyzed per block."""
+    """The run's architecture genome (any config value that is one), analyzed per block; else its module tree."""
     from . import arch, findings
 
     rid = api.store.resolve_run(rid)
     m = api.store.load_manifest(rid) or {}
-
-    def find(d: Any, path: str = "") -> tuple[str, dict] | None:
-        if isinstance(d, dict):
-            if isinstance(d.get("blocks"), list) and all(isinstance(b, dict) and "t" in b for b in d["blocks"]):
-                return path, d
-            for k, v in d.items():
-                r = find(v, f"{path}.{k}" if path else k)
-                if r:
-                    return r
-        return None
-
+    find = _find_genome
     hit = find(m.get("config") or {})
     if not hit:
-        return {"genome": None}
+        return _module_view(api, rid, m)
     key, g = hit
     a = arch.analyze(g)
     fd = findings.load(api.store, rid, compute_missing=m.get("status") not in ("running", "queued")) or {"findings": []}
@@ -500,7 +527,14 @@ def sweeps(api: Api, q: dict, body: Any) -> dict:
     for s in api.store.list_sweeps():
         with api.store.db() as con:
             rows = con.execute("SELECT status, COUNT(*) c FROM runs WHERE sweep=? GROUP BY status", (s["id"],)).fetchall()
+            if not s.get("benchmark"):
+                b = con.execute("SELECT benchmark FROM runs WHERE sweep=? AND benchmark IS NOT NULL LIMIT 1", (s["id"],)).fetchone()
+                s["dataset"] = b[0] if b else None
+            else:
+                s["dataset"] = s["benchmark"]
         s["counts"] = {r["status"]: r["c"] for r in rows}
+        if q.get("dataset") and s["dataset"] != q["dataset"]:
+            continue
         out.append(s)
     return {"sweeps": out}
 
@@ -533,6 +567,69 @@ def benchmarks(api: Api, q: dict, body: Any) -> dict:
 @route("GET", "/api/benchmarks/{bid}")
 def benchmark_detail(api: Api, q: dict, body: Any, bid: str) -> dict:
     return bench_results(api.store, bid, include_trials=q.get("trials") in ("1", "true"))
+
+
+@route("GET", "/api/datasets/{bid}/runs")
+def dataset_runs(api: Api, q: dict, body: Any, bid: str) -> dict:
+    """Every finished run on a dataset: its value of ``metric``, the config keys that vary, and its curve."""
+    runs = api.store.query_runs("benchmark=? AND status='finished'", (bid,))
+    counts: dict[str, int] = {}
+    for r in runs:
+        for k in (r.get("summary") or {}):
+            counts[k] = counts.get(k, 0) + 1
+    try:
+        spec = load_benchmark(api.store, bid)
+    except FileNotFoundError:
+        spec = {}
+    metric = q.get("metric") or spec.get("metric") or (max(counts, key=counts.get) if counts else None)
+    mode = q.get("mode") or spec.get("mode") or "max"
+    curve_key = q.get("curve") or metric
+    if not q.get("curve") and metric and metric.startswith("final/") and "val/" + metric[6:] in counts:
+        curve_key = "val/" + metric[6:]  # a final value has no curve; show its per-epoch counterpart
+    n = int(q.get("max_points", 80))
+    flat = {r["id"]: {k: v for k, v in flatten(r.get("config") or {}).items() if not isinstance(v, (dict, list))} for r in runs}
+    keys = sorted({k for f in flat.values() for k in f})
+    varying = [k for k in keys if len({json.dumps(f.get(k), default=str) for f in flat.values()}) > 1 and k not in ("seed",)]
+    out = []
+    for r in runs:
+        mm = (r.get("summary") or {}).get(metric) or {}
+        val = mm.get("last") if metric and metric.startswith("final/") else (mm.get("max" if mode == "max" else "min") if mm else None)
+        out.append({"id": r["id"], "name": r.get("name"), "sweep": r.get("sweep"), "seed": r.get("seed"), "created": r.get("created"),
+                    "value": val, "duration": (r.get("ended") or 0) - (r.get("created") or 0) if r.get("ended") else None,
+                    "config": {k: flat[r["id"]].get(k) for k in varying},
+                    "curve": lttb(api.metrics(r["id"]).get(curve_key, []), n) if q.get("curves", "1") == "1" else None})
+    return {"dataset": bid, "metric": metric, "mode": mode, "curve": curve_key, "metrics": sorted(counts, key=lambda k: -counts[k]),
+            "varying": varying, "runs": out}
+
+
+@route("GET", "/api/datasets/{bid}/knowledge")
+def knowledge_list(api: Api, q: dict, body: Any, bid: str) -> dict:
+    from . import knowledge
+
+    entries = knowledge.load(api.store, bid)
+    return {"dataset": bid, "entries": entries, "refs": knowledge.resolve_refs(api.store, entries), "statuses": list(knowledge.STATUSES)}
+
+
+@route("POST", "/api/datasets/{bid}/knowledge")
+def knowledge_add(api: Api, q: dict, body: Any, bid: str) -> dict:
+    from . import knowledge
+
+    return knowledge.add(api.store, bid, body or {})
+
+
+@route("PUT", "/api/datasets/{bid}/knowledge/{kid}")
+def knowledge_update(api: Api, q: dict, body: Any, bid: str, kid: str) -> dict:
+    from . import knowledge
+
+    return knowledge.update(api.store, bid, kid, body or {})
+
+
+@route("POST", "/api/datasets/{bid}/knowledge/{kid}/delete")
+def knowledge_delete(api: Api, q: dict, body: Any, bid: str, kid: str) -> dict:
+    from . import knowledge
+
+    knowledge.delete(api.store, bid, kid)
+    return {"ok": True}
 
 
 @route("GET", "/api/evals")

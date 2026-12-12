@@ -353,6 +353,32 @@ def cmd_device(a: argparse.Namespace) -> None:
         print(json.dumps(register_device(store, detect_hardware()), indent=2, default=str))
 
 
+def cmd_knowledge(a: argparse.Namespace) -> None:
+    from . import knowledge
+
+    store = _store()
+    if a.action == "list":
+        entries = knowledge.load(store, a.dataset)
+        if a.json:
+            print(json.dumps(entries, indent=1))
+            return
+        for e in entries:
+            print(f"{e['id']:<6} [{e['status']}] {e['title']}")
+            if e["refs"]:
+                print(f"       refs: {', '.join(e['refs'])}")
+        return
+    fields = {k: v for k, v in (("title", a.title), ("body", a.body), ("status", a.status), ("refs", a.ref), ("author", a.author or None)) if v is not None}
+    if a.action == "add":
+        e = knowledge.add(store, a.dataset, fields)
+    elif a.action == "update":
+        e = knowledge.update(store, a.dataset, a.id, fields)
+    else:
+        knowledge.delete(store, a.dataset, a.id)
+        print(f"deleted {a.id}")
+        return
+    print(json.dumps(e, indent=1) if a.json else f"{e['id']} [{e['status']}] {e['title']}")
+
+
 def cmd_pin(a: argparse.Namespace) -> None:
     from .retention import set_pinned
     from .run import _parse_ref, resolve_checkpoint
@@ -562,6 +588,18 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("gc", help="apply checkpoint retention")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_gc)
+
+    s = sub.add_parser("knowledge", help="what was learned about a dataset, with evidence (runs, sweeps, papers)")
+    s.add_argument("action", choices=["list", "add", "update", "delete"])
+    s.add_argument("dataset", help="dataset / benchmark id")
+    s.add_argument("id", nargs="?", help="entry id (update, delete)")
+    s.add_argument("--title")
+    s.add_argument("--body", help="markdown; run-0123 / sweep-0004 in it become references")
+    s.add_argument("--status", help="established | likely | hypothesis | refuted | open")
+    s.add_argument("--ref", action="append", default=None, help="run id, sweep id, URL or citation (repeatable)")
+    s.add_argument("--author", default="")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_knowledge)
 
     s = sub.add_parser("pin", help="keep checkpoints from retention and sweep pruning (teachers, ensemble members)")
     s.add_argument("refs", nargs="+", help="run-0012 (latest kept checkpoint) or run-0012@500")

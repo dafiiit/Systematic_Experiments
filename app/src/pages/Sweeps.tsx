@@ -1,12 +1,14 @@
 import { useNavigate } from "react-router-dom";
 import { useApi } from "../api";
+import { useDataset } from "../dataset";
 import { STATUS_COLORS } from "../components/Chart";
 import { DataTable, Empty, ErrorBox, Loading } from "../components/ui";
 import { fmtAgo } from "../fmt";
 import StrategyCompare from "../components/StrategyCompare";
 
 export default function Sweeps() {
-  const { data, error } = useApi<any>("/api/sweeps", 5000);
+  const [ds] = useDataset();
+  const { data, error } = useApi<any>(`/api/sweeps${ds ? `?dataset=${encodeURIComponent(ds)}` : ""}`, 5000);
   const nav = useNavigate();
   return (
     <div className="page">
@@ -30,7 +32,7 @@ export default function Sweeps() {
             empty={<Empty>No sweeps yet. Create one with <code>sx sweep create sweep.yaml --run</code> or <code>sx.Sweep(space=…).run(train)</code>.</Empty>}
             cols={[
               { key: "name", label: "Sweep", render: (s: any) => <><strong>{s.name}</strong> <span className="mono muted">{s.id}</span></> },
-              { key: "bench", label: "Benchmark", render: (s: any) => <span className="muted">{s.benchmark ?? "–"}</span> },
+              { key: "bench", label: "Dataset", render: (s: any) => <span className="muted">{s.dataset ?? s.benchmark ?? "–"}</span> },
               { key: "metric", label: "Objective", render: (s: any) => <span className="mono">{s.metric} ({s.mode})</span> },
               { key: "strategy", label: "Strategy", render: (s: any) => <span className="chip">{s.strategy}</span> },
               { key: "group", label: "Group", render: (s: any) => <span className="muted mono small" style={{ whiteSpace: "nowrap" }}>{s.group ?? "–"}</span> },

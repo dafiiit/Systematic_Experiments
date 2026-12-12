@@ -2,7 +2,9 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useApi } from "../api";
 import { base, Chart, PALETTE, theme } from "../components/Chart";
-import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Seg } from "../components/ui";
+import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Seg, Tabs } from "../components/ui";
+import DatasetRuns from "../components/DatasetRuns";
+import Knowledge from "../components/Knowledge";
 import { fmtNum, shortParams } from "../fmt";
 
 export default function BenchmarkDetail() {
@@ -11,6 +13,7 @@ export default function BenchmarkDetail() {
   const { data, error } = useApi<any>(`/api/benchmarks/${id}${trials ? "?trials=1" : ""}`, 8000);
   const nav = useNavigate();
   const [axis, setAxis] = useState<"latency" | "energy">("latency");
+  const [tab, setTab] = useState<"knowledge" | "runs" | "leaderboard">("knowledge");
   if (error) return <div className="page"><ErrorBox error={error} /></div>;
   if (!data) return <Loading />;
   const b = data.benchmark;
@@ -18,7 +21,7 @@ export default function BenchmarkDetail() {
 
   return (
     <div className="page">
-      <div className="crumbs"><Link to="/benchmarks">Benchmarks</Link> / {b.id}</div>
+      <div className="crumbs"><Link to="/benchmarks">Datasets</Link> / {b.id}</div>
       <div className="page-head">
         <div>
           <h1>{b.id}</h1>
@@ -33,6 +36,10 @@ export default function BenchmarkDetail() {
         </label>
       </div>
 
+      <Tabs tabs={[{ id: "knowledge", label: "Knowledge" }, { id: "runs", label: "All runs" }, { id: "leaderboard", label: "Leaderboard & devices" }]} value={tab} onChange={setTab} />
+      {tab === "knowledge" && <Knowledge dataset={b.id} />}
+      {tab === "runs" && <DatasetRuns dataset={b.id} />}
+      {tab === "leaderboard" && <>
       <div className="panel flush" style={{ marginBottom: 14 }}>
         <h2>Leaderboard</h2>
         <DataTable
@@ -96,6 +103,7 @@ export default function BenchmarkDetail() {
           </div>
         )}
       </div>
+      </>}
     </div>
   );
 }

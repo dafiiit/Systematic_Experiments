@@ -88,6 +88,8 @@ h3 { font-size: 12px; font-weight: 600; margin: 0 0 8px; color: var(--text-2); t
 .nav a:hover { background: var(--panel-2); text-decoration: none; color: var(--text); }
 .nav a.active { background: var(--accent-soft); color: var(--accent); }
 .nav svg { width: 15px; height: 15px; flex: none; }
+.dataset-pick { padding: 0 8px 10px; }
+.dataset-pick select { width: 100%; }
 .nav-section { margin: 14px 9px 4px; font-size: 11px; color: var(--text-3); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
 .sidebar-foot { margin-top: auto; padding: 10px 8px 0; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-3); }
 .sidebar-foot .ws { color: var(--text-2); font-family: var(--mono); word-break: break-all; }

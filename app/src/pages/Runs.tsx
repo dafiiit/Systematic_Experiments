@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useApi } from "../api";
+import { useDataset } from "../dataset";
 import { fmtAgo, fmtDuration, fmtNum, runDuration } from "../fmt";
 import { DataTable, ErrorBox, Loading, RunLink, Status } from "../components/ui";
 
@@ -15,7 +16,8 @@ export default function Runs() {
   if (kind) qs.set("kind", kind);
   if (status) qs.set("status", status);
   if (params.get("sweep")) qs.set("sweep", params.get("sweep")!);
-  if (params.get("benchmark")) qs.set("benchmark", params.get("benchmark")!);
+  const [ds] = useDataset();
+  if (params.get("benchmark") || ds) qs.set("benchmark", params.get("benchmark") || ds);
   if (params.get("q")) qs.set("q", params.get("q")!);
   const { data, error } = useApi<any>(`/api/runs?${qs}`, 5000);
   const [sel, setSel] = useState<Set<string>>(new Set());
@@ -50,7 +52,7 @@ export default function Runs() {
       <div className="page-head">
         <div>
           <h1>Runs</h1>
-          <div className="sub">{data ? `${data.runs.length} runs` : " "}</div>
+          <div className="sub">{data ? `${data.runs.length} runs${ds ? ` on ${ds}` : ""}` : " "}</div>
         </div>
         <div className="row">
           <button className="primary" disabled={sel.size < 2} onClick={() => nav(`/compare?runs=${[...sel].join(",")}`)}>

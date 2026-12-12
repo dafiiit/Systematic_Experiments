@@ -9,7 +9,7 @@ export default function Benchmarks() {
     <div className="page">
       <div className="page-head">
         <div>
-          <h1>Benchmarks</h1>
+          <h1>Datasets</h1>
           <div className="sub">A benchmark fixes the dataset, metric and tolerance, so results from different people and devices can be compared.</div>
         </div>
       </div>

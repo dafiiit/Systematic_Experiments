@@ -241,6 +241,13 @@ class Run:
         """
         objs = {k: v for k, v in (("model", model), ("optimizer", optimizer), ("scheduler", scheduler)) if v is not None}
         objs.update(objects)
+        if model is not None and hasattr(model, "named_modules") and not (self.dir / "model.json").exists():
+            try:
+                from . import modelinfo
+
+                modelinfo.save(self.store, self.id, model)
+            except Exception:  # noqa: BLE001 - a summary must never break training
+                pass
         state = {
             "step": int(step),
             "run": self.id,
@@ -669,6 +676,16 @@ def _require() -> Run:
 
 def log(data: Mapping[str, Any] | None = None, step: int | None = None, **kwargs: Any) -> None:
     _require().log(data, step, **kwargs)
+
+
+def log_model(model: Any, example_input: Any = None) -> Path:
+    """Record the model's structure (and output shapes, given an example input) for the app's Architecture tab."""
+    from . import modelinfo
+
+    run = current()
+    if run is None:
+        raise RuntimeError("sx.log_model() needs an active run (sx.init)")
+    return modelinfo.save(run.store, run.id, model, example_input)
 
 
 def log_samples(loss: Any, **kw: Any) -> Path:

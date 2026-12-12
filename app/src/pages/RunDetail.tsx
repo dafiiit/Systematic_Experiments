@@ -2,12 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { post, put, useApi } from "../api";
 import { Chart, lineOption } from "../components/Chart";
-import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Markdown, RunLink, Status, Tabs } from "../components/ui";
+import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Markdown, RunLink, Seg, Status, Tabs } from "../components/ui";
 import { fmtBytes, fmtDate, fmtDuration, fmtNum, runDuration } from "../fmt";
 import Layers from "../components/Layers";
 import { RunFindings } from "../components/Findings";
 import Architecture from "../components/Architecture";
 import Samples from "../components/Samples";
+import { improvementRate, TONE_COLOR, trend } from "../trend";
 
 type Tab = "metrics" | "samples" | "arch" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
 
@@ -209,6 +210,7 @@ export function Metrics({ runId, live }: { runId: string; live: boolean }) {
   const { data } = useApi<any>(`/api/runs/${runId}/metrics?max_points=800`, live ? 3000 : false);
   const [smoothing, setSmoothing] = useState(0);
   const [logY, setLogY] = useState(false);
+  const [view, setView] = useState<"value" | "rate">("value");
   const series = data?.series ?? {};
   const keys = Object.keys(series).sort();
   if (!data) return <Loading />;
@@ -217,6 +219,8 @@ export function Metrics({ runId, live }: { runId: string; live: boolean }) {
   return (
     <div className="stack">
       <div className="row">
+        <Seg options={[{ id: "value", label: "Values" }, { id: "rate", label: "Improvement rate" }]} value={view} onChange={setView} />
+        {view === "rate" && <span className="muted small">% change per 10 % of the run (trailing window); above 0 = still getting better</span>}
         <label className="row small muted">
           Smoothing
           <input type="range" min={0} max={0.99} step={0.01} value={smoothing} onChange={(e) => setSmoothing(Number(e.target.value))} />
@@ -232,15 +236,24 @@ export function Metrics({ runId, live }: { runId: string; live: boolean }) {
           <h3>{g}</h3>
           <div className="chart-grid">
             {ks.map((k) => {
-              const pts = series[k].map((p: any) => [p[0], p[1]]);
+              const pts = series[k].map((p: any) => [p[0], p[1]]) as [number, number][];
               const last = pts.length ? pts[pts.length - 1][1] : null;
+              const tr = trend(pts, k);
+              const rate = view === "rate" ? improvementRate(pts, k) : [];
+              const opt: any = view === "rate"
+                ? lineOption([{ name: `${k} rate`, points: rate }], { smoothing, xName: "step" })
+                : lineOption([{ name: k, points: pts }], { smoothing, logY: logY && pts.every((p: any) => p[1] > 0), xName: "step" });
+              if (view === "rate" && opt.series?.length) {
+                opt.series[opt.series.length - 1].markLine = { silent: true, symbol: "none", lineStyle: { color: "#9a9a92", type: "dashed" }, data: [{ yAxis: 0 }] };
+              }
               return (
                 <div key={k} className="panel">
                   <div className="chart-title">
                     {k}
                     <span>last {fmtNum(last)}</span>
                   </div>
-                  <Chart height={190} option={lineOption([{ name: k, points: pts }], { smoothing, logY: logY && pts.every((p: any) => p[1] > 0), xName: "step" })} />
+                  {tr && <div className="small" style={{ color: TONE_COLOR[tr.tone], marginTop: -4, marginBottom: 2 }}>{tr.label}</div>}
+                  {view === "rate" && !rate.length ? <Empty>Too few points.</Empty> : <Chart height={190} option={opt} />}
                 </div>
               );
             })}
