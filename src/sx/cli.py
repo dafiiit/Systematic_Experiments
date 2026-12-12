@@ -353,6 +353,34 @@ def cmd_device(a: argparse.Namespace) -> None:
         print(json.dumps(register_device(store, detect_hardware()), indent=2, default=str))
 
 
+def cmd_propose(a: argparse.Namespace) -> None:
+    from . import proposals
+    from .config import parse_cli_value
+
+    store = _store()
+    if a.action == "list":
+        for p in proposals.load(store, a.dataset):
+            print(f"{p['id']:<5} [{p['status']}] {p['title']}  base={p.get('base')} changes={p.get('changes')} runs={p.get('runs')}")
+    elif a.action == "settings":
+        if a.command:
+            print(proposals.set_settings(store, a.dataset, a.command, a.cwd or os.getcwd()))
+        else:
+            print(proposals.settings(store, a.dataset))
+    elif a.action == "add":
+        changes = {}
+        for kv in a.set:
+            k, v = kv.split("=", 1)
+            changes[k] = parse_cli_value(v)
+        p = proposals.add(store, a.dataset, {"title": a.title, "why": a.why, "base": a.base, "changes": changes,
+                                              "seeds": [int(x) for x in a.seeds.split(",")], "author": a.author})
+        print(f"{p['id']} [{p['status']}] {p['title']}")
+    elif a.action == "start":
+        print(proposals.start(store, a.dataset, a.id))
+    else:  # run: in this process (what the background job executes)
+        p = proposals.run(store, a.dataset, a.id)
+        print(f"{p['id']} {p['status']}: {p['runs']}")
+
+
 def cmd_knowledge(a: argparse.Namespace) -> None:
     from . import knowledge
 
@@ -588,6 +616,20 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("gc", help="apply checkpoint retention")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_gc)
+
+    s = sub.add_parser("propose", help="experiment proposals: a base run + config changes + reasoning, run from the app or here")
+    s.add_argument("action", choices=["list", "add", "run", "start", "settings"])
+    s.add_argument("dataset")
+    s.add_argument("id", nargs="?", help="proposal id (run, start)")
+    s.add_argument("--title")
+    s.add_argument("--why", default="")
+    s.add_argument("--base", help="run whose config is the starting point")
+    s.add_argument("--set", action="append", default=[], help="key=value change (repeatable)")
+    s.add_argument("--seeds", default="0")
+    s.add_argument("--author", default="claude")
+    s.add_argument("--command", help="settings: training command, e.g. 'python train.py'")
+    s.add_argument("--cwd", help="settings: working directory for the command")
+    s.set_defaults(fn=cmd_propose)
 
     s = sub.add_parser("knowledge", help="what was learned about a dataset, with evidence (runs, sweeps, papers)")
     s.add_argument("action", choices=["list", "add", "update", "delete"])

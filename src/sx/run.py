@@ -678,6 +678,27 @@ def log(data: Mapping[str, Any] | None = None, step: int | None = None, **kwargs
     _require().log(data, step, **kwargs)
 
 
+def log_histogram(tag: str, values: Any, step: int | None = None, bins: int = 40) -> None:
+    """Record the distribution of ``values`` (tensor or array) under ``tag`` at ``step``: the app's Histograms tab."""
+    import json as _json
+
+    import numpy as _np
+
+    from .diagnostics import histogram
+
+    run = current()
+    if run is None:
+        raise RuntimeError("sx.log_histogram() needs an active run (sx.init)")
+    if not hasattr(values, "detach"):
+        import torch
+
+        values = torch.as_tensor(_np.asarray(values, dtype=_np.float32))
+    h = histogram(values, bins=bins)
+    if h:
+        with open(run.dir / "histograms.jsonl", "a", encoding="utf-8") as f:
+            f.write(_json.dumps({"iter": None, "step": step, "h": {tag: h}}) + "\n")
+
+
 def log_model(model: Any, example_input: Any = None) -> Path:
     """Record the model's structure (and output shapes, given an example input) for the app's Architecture tab."""
     from . import modelinfo

@@ -15,7 +15,7 @@ fingerprints, exit status) is recorded automatically.
 
 from .compat import SummaryWriter
 from .config import Config
-from .run import Diverged, Run, checkpoint, current, device, finish, init, load_checkpoint, log, log_model, log_samples, use_checkpoint, note, restore
+from .run import Diverged, Run, checkpoint, current, device, finish, init, load_checkpoint, log, log_histogram, log_model, log_samples, use_checkpoint, note, restore
 from .seeding import generator, seed_everything, worker_init_fn
 from .store import Store, get_store
 from .sweep import Sweep
@@ -54,7 +54,7 @@ def export(*args, **kwargs):  # noqa: D103
 
 
 __all__ = [
-    "init", "log", "checkpoint", "restore", "finish", "device", "note", "current", "load_checkpoint", "use_checkpoint", "log_samples", "log_model",
+    "init", "log", "checkpoint", "restore", "finish", "device", "note", "current", "load_checkpoint", "use_checkpoint", "log_samples", "log_model", "log_histogram",
     "Run", "Config", "Diverged", "Sweep", "SummaryWriter", "Store", "get_store",
     "seed_everything", "worker_init_fn", "generator", "evaluate", "profile", "export",
     "watch", "analyze_layers",

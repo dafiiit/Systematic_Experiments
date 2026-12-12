@@ -28,9 +28,19 @@ class SummaryWriter:
     def add_text(self, tag: str, text_string: str, global_step: int | None = None, **_: Any) -> None:
         self.run.note(f"**{tag}** (step {global_step}): {text_string}")
 
+    def add_histogram(self, tag: str, values: Any, global_step: int | None = None, bins: Any = "tensorflow", **_: Any) -> None:
+        from .run import log_histogram
+
+        log_histogram(tag, values, step=global_step)
+
+    def add_graph(self, model: Any, input_to_model: Any = None, *_: Any, **__: Any) -> None:
+        from . import modelinfo
+
+        modelinfo.save(self.run.store, self.run.id, model, input_to_model)
+
     def __getattr__(self, name: str) -> Any:
         if name.startswith("add_"):
-            return lambda *a, **k: None  # images, histograms, graphs: not recorded (yet)
+            return lambda *a, **k: None  # images etc.: not recorded (yet)
         raise AttributeError(name)
 
     def flush(self) -> None:

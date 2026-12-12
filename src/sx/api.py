@@ -264,7 +264,8 @@ def get_run(api: Api, q: dict, body: Any, rid: str) -> dict:
             pass
     m["files"] = {"layers": (d / "layers.jsonl").exists() or (d / "layers_report.json").exists(),
                   "arch": _find_genome(m.get("config") or {}) is not None or (d / "model.json").exists(),
-                  "samples": (d / "samples").is_dir()}
+                  "samples": (d / "samples").is_dir(),
+                  "histograms": (d / "histograms.jsonl").exists()}
     return {
         "manifest": m,
         "notes": (d / "notes.md").read_text(encoding="utf-8") if (d / "notes.md").exists() else "",
@@ -306,7 +307,37 @@ def compare(api: Api, q: dict, body: Any) -> dict:
     all_keys = sorted({k for c in configs.values() for k in c})
     diff = {k: {r: configs[r].get(k) for r in configs} for k in all_keys if len({json.dumps(configs[r].get(k), default=str) for r in configs}) > 1}
     same = {k: next(iter(configs.values())).get(k) for k in all_keys if k not in diff} if configs else {}
-    return {"runs": runs, "series": series, "config_diff": diff, "config_same": same}
+    return {"runs": runs, "series": series, "config_diff": diff, "config_same": same, "arch": _arch_diff(api, [r["id"] for r in runs])}
+
+
+def _arch_diff(api: Api, ids: list[str]) -> dict | None:
+    """Module-by-module differences between the runs' recorded models (leaf modules, aligned by name)."""
+    from . import modelinfo
+
+    infos = {rid: modelinfo.load(api.store, rid) for rid in ids}
+    if not any(infos.values()):
+        return None
+    summary = {}
+    cells: dict[str, dict] = {}
+    order: list[str] = []
+    for rid, info in infos.items():
+        if not info:
+            summary[rid] = None
+            continue
+        g = _find_genome((api.store.load_manifest(rid) or {}).get("config") or {})
+        summary[rid] = {"type": info["type"], "params": info["params"], "modules": len(info["modules"]) - 1,
+                        "describe": __import__("sx.arch", fromlist=["describe"]).describe(g[1]) if g else None}
+        for r in info["modules"]:
+            if not r["leaf"] or not r["name"]:
+                continue
+            if r["name"] not in cells:
+                cells[r["name"]] = {}
+                order.append(r["name"])
+            cells[r["name"]][rid] = {"type": r["type"], "extra": r["extra"], "params": r["own"], "shape": r["shape"]}
+    sig = lambda c: json.dumps([c["type"], c["extra"], c["params"], c["shape"]]) if c else "-"  # noqa: E731
+    diff = [{"name": n, "cells": {rid: cells[n].get(rid) for rid in ids}} for n in order
+            if len({sig(cells[n].get(rid)) for rid in ids if infos.get(rid)}) > 1]
+    return {"summary": summary, "diff": diff, "same": len(order) - len(diff)}
 
 
 @route("GET", "/api/runs/{rid}/output")
@@ -404,6 +435,15 @@ def run_findings(api: Api, q: dict, body: Any, rid: str) -> dict:
     if q.get("recompute"):
         return findings.compute_for_run(api.store, rid)
     return findings.load(api.store, rid) or {"findings": []}
+
+
+@route("GET", "/api/runs/{rid}/histograms")
+def run_histograms(api: Api, q: dict, body: Any, rid: str) -> dict:
+    """Per-tag distributions over training (weights, biases, activations, gradients, sx.log_histogram)."""
+    from .diagnostics import read_histograms
+
+    rid = api.store.resolve_run(rid)
+    return {"run": rid, "tags": read_histograms(api.store.run_dir(rid) / "histograms.jsonl", int(q.get("max_slices", 50)))}
 
 
 @route("GET", "/api/runs/{rid}/samples")
@@ -630,6 +670,101 @@ def knowledge_delete(api: Api, q: dict, body: Any, bid: str, kid: str) -> dict:
 
     knowledge.delete(api.store, bid, kid)
     return {"ok": True}
+
+
+@route("GET", "/api/datasets/{bid}/proposals")
+def proposals_list(api: Api, q: dict, body: Any, bid: str) -> dict:
+    from . import jobs, proposals
+
+    items = proposals.load(api.store, bid)
+    running = {j["name"]: j for j in jobs.list_jobs(api.store)}
+    for p in items:  # a job that died leaves "running": show it as stopped
+        j = running.get(proposals.job_name(bid, p["id"]))
+        if p["status"] in ("running", "queued") and j and j.get("status") not in ("running", "stopping"):
+            p["status"] = "stopped"
+    return {"dataset": bid, "proposals": items, "results": proposals.results(api.store, bid, items),
+            "settings": proposals.settings(api.store, bid)}
+
+
+@route("POST", "/api/datasets/{bid}/proposals")
+def proposals_add(api: Api, q: dict, body: Any, bid: str) -> dict:
+    from . import proposals
+
+    body = body or {}
+    p = proposals.add(api.store, bid, body)
+    if body.get("run"):
+        proposals.start(api.store, bid, p["id"])
+    return p
+
+
+@route("PUT", "/api/datasets/{bid}/proposals/{pid}")
+def proposals_update(api: Api, q: dict, body: Any, bid: str, pid: str) -> dict:
+    from . import proposals
+
+    return proposals.update(api.store, bid, pid, body or {})
+
+
+@route("POST", "/api/datasets/{bid}/proposals/{pid}/run")
+def proposals_run(api: Api, q: dict, body: Any, bid: str, pid: str) -> dict:
+    from . import proposals
+
+    return proposals.start(api.store, bid, pid)
+
+
+@route("POST", "/api/datasets/{bid}/proposals/{pid}/stop")
+def proposals_stop(api: Api, q: dict, body: Any, bid: str, pid: str) -> dict:
+    from . import jobs, proposals
+
+    return jobs.stop(api.store, proposals.job_name(bid, pid))
+
+
+@route("POST", "/api/datasets/{bid}/proposals/{pid}/delete")
+def proposals_delete(api: Api, q: dict, body: Any, bid: str, pid: str) -> dict:
+    from . import proposals
+
+    proposals.delete(api.store, bid, pid)
+    return {"ok": True}
+
+
+@route("PUT", "/api/datasets/{bid}/proposal-settings")
+def proposals_settings(api: Api, q: dict, body: Any, bid: str) -> dict:
+    from . import proposals
+
+    return proposals.set_settings(api.store, bid, body["command"], body.get("cwd"))
+
+
+@route("GET", "/api/runs/{rid}/config")
+def run_config(api: Api, q: dict, body: Any, rid: str) -> dict:
+    rid = api.store.resolve_run(rid)
+    return {"run": rid, "config": (api.store.load_manifest(rid) or {}).get("config") or {}}
+
+
+_calib: dict = {"status": "idle"}
+
+
+@route("POST", "/api/devices/calibrate")
+def device_calibrate(api: Api, q: dict, body: Any) -> dict:
+    """Measure this machine's matmul throughput and memory bandwidth in the background."""
+    if _calib.get("status") == "running":
+        return _calib
+
+    def work() -> None:
+        try:
+            from .evaluation import calibrate
+
+            _calib.update(status="done", result=calibrate(api.store), ended=time.time())
+        except Exception as e:  # noqa: BLE001
+            _calib.update(status="failed", error=f"{type(e).__name__}: {e}", ended=time.time())
+
+    _calib.clear()
+    _calib.update(status="running", started=time.time())
+    threading.Thread(target=work, daemon=True).start()
+    return _calib
+
+
+@route("GET", "/api/devices/calibrate")
+def device_calibrate_status(api: Api, q: dict, body: Any) -> dict:
+    return _calib
 
 
 @route("GET", "/api/evals")

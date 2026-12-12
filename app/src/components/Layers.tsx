@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useApi } from "../api";
 import { base, Chart, lineOption, PALETTE, theme } from "./Chart";
-import { DataTable, Empty, Loading, Seg } from "./ui";
+import { DataTable, Empty, Info, Loading, Seg } from "./ui";
 import { fmtNum, fmtPct } from "../fmt";
 
 export const SUGGESTION_COLORS: Record<string, string> = { shrink: "#4C78A8", grow: "#F58518", ok: "#54A24B", output: "#9a9a92" };
@@ -57,10 +57,10 @@ export default function Layers({ runId, live }: { runId: string; live: boolean }
                 { key: "name", label: "Layer", render: (l: any) => <div style={{ whiteSpace: "nowrap" }}><span className="mono">{l.name}</span><div className="muted small">{l.type} {l.shape.join("×")}</div></div> },
                 { key: "width", label: "Units", num: true, sort: (l: any) => l.width, render: (l: any) => l.width },
                 { key: "params", label: "Params", num: true, sort: (l: any) => l.params, render: (l: any) => fmtNum(l.params, 3) },
-                { key: "imp", label: "Importance", num: true, sort: (l: any) => l.importance, render: (l: any) => (l.importance == null ? "–" : fmtPct(l.importance)) },
+                { key: "imp", label: <>Importance<Info k="importance" /></>, num: true, sort: (l: any) => l.importance, render: (l: any) => (l.importance == null ? "–" : fmtPct(l.importance)) },
                 { key: "k90", label: "Units for 90 %", num: true, sort: (l: any) => l.imp_k90, render: (l: any) => (l.imp_k90 == null || l.output_layer ? "–" : `${l.imp_k90} / ${l.width}`) },
-                { key: "eff", label: "Eff. width", num: true, sort: (l: any) => l.eff_width, render: (l: any) => fmtNum(l.eff_width, 3) },
-                { key: "dead", label: "Dead", num: true, sort: (l: any) => l.dead_frac, render: (l: any) => fmtPct(l.dead_frac) },
+                { key: "eff", label: <>Eff. width<Info k="eff_width" /></>, num: true, sort: (l: any) => l.eff_width, render: (l: any) => fmtNum(l.eff_width, 3) },
+                { key: "dead", label: <>Dead<Info k="dead_frac" /></>, num: true, sort: (l: any) => l.dead_frac, render: (l: any) => fmtPct(l.dead_frac) },
                 { key: "reinit", label: "Re-init", num: true, sort: (l: any) => l.reinit_loss_ratio, render: (l: any) => ratio(l.reinit_loss_ratio) },
                 ...[0.25, 0.5, 0.75].map((f) => ({
                   key: `p${f}`, label: `Remove ${f * 100} %`, num: true,
@@ -87,7 +87,7 @@ export default function Layers({ runId, live }: { runId: string; live: boolean }
       <div className="panel">
         <div className="panel-head">
           <h2>Training dynamics per layer</h2>
-          <Seg options={DYN.map((d) => ({ id: d.id, label: d.label }))} value={dyn} onChange={setDyn} />
+          <Seg options={DYN.map((d) => ({ id: d.id, label: d.label }))} value={dyn} onChange={setDyn} /><Info k={dyn} />
         </div>
         <div className="muted small" style={{ marginBottom: 8 }}>{DYN.find((d) => d.id === dyn)!.hint}</div>
         {data.series.length ? <Dynamics data={data} metric={dyn} /> : <Empty>No training dynamics recorded. Add <code>sx.watch(model)</code> before the training loop.</Empty>}

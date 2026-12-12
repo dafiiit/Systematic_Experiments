@@ -2,7 +2,8 @@ import { useState } from "react";
 import { useApi } from "../api";
 import { fmtNum } from "../fmt";
 import { SeverityChip } from "./Findings";
-import { DataTable, Loading, RunLink, Seg } from "./ui";
+import { DataTable, Info, Loading, RunLink, Seg } from "./ui";
+import ModelGraph from "./ModelGraph";
 
 const TYPE_COLORS: Record<string, string> = {
   conv: "#4C78A8", res: "#F58518", sep: "#54A24B", se: "#B279A2", pool: "#9a9a92",
@@ -95,6 +96,7 @@ export default function Architecture({ runId }: { runId: string }) {
 function ModuleTree({ data }: { data: any }) {
   const maxDepth = Math.max(...data.modules.map((m: any) => m.depth));
   const [depth, setDepth] = useState<string>(String(Math.min(2, maxDepth)));
+  const [view, setView] = useState<"graph" | "table">(data.graph ? "graph" : "table");
   const total = data.params || 1;
   const d = depth === "all" ? Infinity : Number(depth);
   const rows = data.modules.filter((m: any) => m.depth > 0 && m.depth <= d);
@@ -110,11 +112,13 @@ function ModuleTree({ data }: { data: any }) {
             {data.input_shape ? ` · input ${data.input_shape.join(" × ")}` : ""} · {data.modules.length - 1} modules</span>
         </div>
         <div className="row" style={{ marginTop: 8, gap: 10 }}>
-          <Seg options={[...depthOpts, ...(maxDepth > 4 ? [] : []), { id: "all", label: "All" }]} value={depth} onChange={setDepth} />
-          {!hasShapes && <span className="muted small">Output shapes: call <span className="mono">sx.log_model(model, example_input)</span>.</span>}
+          <Seg options={[{ id: "graph", label: "Graph" }, { id: "table", label: "Table" }]} value={view} onChange={setView} />
+          {view === "table" && <Seg options={[...depthOpts, { id: "all", label: "All" }]} value={depth} onChange={setDepth} />}
+          {!data.graph && <span className="muted small">Graph and output shapes: call <span className="mono">sx.log_model(model, example_input)</span>.</span>}
         </div>
       </div>
-      <div className="panel flush">
+      {view === "graph" && data.graph && <ModelGraph graph={data.graph} modules={data.modules} />}
+      {view === "table" && <div className="panel flush">
         <DataTable
           rows={rows}
           rowKey={(r: any) => r.name}
@@ -122,9 +126,9 @@ function ModuleTree({ data }: { data: any }) {
             { key: "name", label: "Module", render: (r: any) => <span className="mono" style={{ paddingLeft: 14 * (r.depth - 1) }}>{r.name.split(".").pop()}<span className="muted small"> {r.depth > 1 ? r.name : ""}</span></span> },
             { key: "type", label: "Type", render: (r: any) => <span className="chip" style={{ background: r.leaf ? undefined : "transparent" }}>{r.type}</span> },
             { key: "extra", label: "Settings", render: (r: any) => <span className="muted small mono">{r.extra}</span> },
-            ...(hasShapes ? [{ key: "shape", label: "Output", render: (r: any) => <span className="mono">{r.shape ? r.shape.join(" × ") : "–"}</span> }] : []),
-            { key: "params", label: "Params", num: true, sort: (r: any) => r.params, render: (r: any) => fmtNum(r.params, 3) },
-            { key: "share", label: "Share", num: true, sort: (r: any) => r.params, render: (r: any) => (
+            ...(hasShapes ? [{ key: "shape", label: <>Output<Info k="output_shape" /></>, render: (r: any) => <span className="mono">{r.shape ? r.shape.join(" × ") : "–"}</span> }] : []),
+            { key: "params", label: <>Params<Info k="params" /></>, num: true, sort: (r: any) => r.params, render: (r: any) => fmtNum(r.params, 3) },
+            { key: "share", label: <>Share<Info k="share" /></>, num: true, sort: (r: any) => r.params, render: (r: any) => (
               <span className="row" style={{ gap: 4, justifyContent: "flex-end" }}>
                 <span style={{ display: "inline-block", width: 50 * (r.params / total), height: 6, background: "#4C78A8", borderRadius: 2 }} />
                 {`${Math.round((100 * r.params) / total)} %`}
@@ -135,7 +139,7 @@ function ModuleTree({ data }: { data: any }) {
               </span>) },
           ]}
         />
-      </div>
+      </div>}
     </div>
   );
 }

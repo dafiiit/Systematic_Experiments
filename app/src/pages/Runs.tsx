@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useApi } from "../api";
 import { useDataset } from "../dataset";
 import { fmtAgo, fmtDuration, fmtNum, runDuration } from "../fmt";
-import { DataTable, ErrorBox, Loading, RunLink, Status } from "../components/ui";
+import { DataTable, ErrorBox, Info, Loading, RunLink, Status } from "../components/ui";
 
 const STATUSES = ["running", "finished", "failed", "diverged", "oom", "crashed", "killed", "timeout", "queued"];
 
@@ -119,7 +119,13 @@ export default function Runs() {
             cols={[
               {
                 key: "sel",
-                label: "",
+                label: (
+                  <input type="checkbox" title="Select all shown runs"
+                    checked={!!data?.runs.length && data.runs.every((r: any) => sel.has(r.id))}
+                    ref={(el) => { if (el) el.indeterminate = sel.size > 0 && !data?.runs.every((r: any) => sel.has(r.id)); }}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setSel(e.target.checked ? new Set(data.runs.map((r: any) => r.id)) : new Set())} />
+                ),
                 render: (r: any) => (
                   <input type="checkbox" checked={sel.has(r.id)} onClick={(e) => e.stopPropagation()} onChange={() => toggle(r.id)} />
                 ),
@@ -139,11 +145,11 @@ export default function Runs() {
                 ),
               },
               { key: "bench", label: "Benchmark", sort: (r: any) => r.benchmark, render: (r: any) => <span className="muted">{r.benchmark ?? ""}</span> },
-              { key: "seed", label: "Seed", num: true, sort: (r: any) => r.seed, render: (r: any) => r.seed },
+              { key: "seed", label: <>Seed<Info k="seed" /></>, num: true, sort: (r: any) => r.seed, render: (r: any) => r.seed },
               { key: "acc", label: "Device", sort: (r: any) => r.accelerator, render: (r: any) => <span className="chip">{r.accelerator ?? "–"}</span> },
               {
                 key: "metric",
-                label: shownMetric || "Best",
+                label: <>{shownMetric || "Best"}<Info k={shownMetric || "final/score"} /></>,
                 num: true,
                 sort: (r: any) => (shownMetric ? r.metrics?.[shownMetric]?.last : r.best),
                 render: (r: any) => fmtNum(shownMetric ? r.metrics?.[shownMetric]?.last : r.best),

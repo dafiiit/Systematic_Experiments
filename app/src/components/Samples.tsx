@@ -123,10 +123,10 @@ export default function Samples({ runId }: { runId: string }) {
           <div className="row" style={{ gap: 18, flexWrap: "wrap" }}>
             <Stat label="Samples" value={s.n} />
             <Stat label="Mean" value={fmtNum(s.mean, 3)} />
-            <Stat label="Median" value={fmtNum(s.median, 3)} />
-            <Stat label="90th pct" value={fmtNum(s.p90, 3)} />
+            <Stat label="Median" value={fmtNum(s.median, 3)} info="median" />
+            <Stat label="90th pct" value={fmtNum(s.p90, 3)} info="p90" />
             <Stat label="Worst" value={fmtNum(s.max, 3)} />
-            <Stat label="Worst 10 % carry" value={`${Math.round(100 * s.top10_share)} %`} hint="share of the total loss" />
+            <Stat label="Worst 10 % carry" value={`${Math.round(100 * s.top10_share)} %`} hint="share of the total loss" info="top10_share" />
           </div>
           <div>
             <Histogram hist={data.hist} marks={data.items.slice(0, 1).map((it: any) => it.loss).filter((v: any) => v != null)} />

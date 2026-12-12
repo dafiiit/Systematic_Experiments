@@ -2,15 +2,16 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { post, put, useApi } from "../api";
 import { Chart, lineOption } from "../components/Chart";
-import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Markdown, RunLink, Seg, Status, Tabs } from "../components/ui";
+import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Info, Markdown, RunLink, Seg, Status, Tabs } from "../components/ui";
 import { fmtBytes, fmtDate, fmtDuration, fmtNum, runDuration } from "../fmt";
 import Layers from "../components/Layers";
 import { RunFindings } from "../components/Findings";
 import Architecture from "../components/Architecture";
 import Samples from "../components/Samples";
+import Histograms from "../components/Histograms";
 import { improvementRate, TONE_COLOR, trend } from "../trend";
 
-type Tab = "metrics" | "samples" | "arch" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
+type Tab = "metrics" | "hist" | "samples" | "arch" | "layers" | "config" | "checkpoints" | "evals" | "notes" | "output" | "code" | "env" | "manifest";
 
 export default function RunDetail() {
   const { id } = useParams();
@@ -43,6 +44,7 @@ export default function RunDetail() {
           <div className="sub row">
             <span>{m.kind}</span>·<span>{fmtDate(m.created)}</span>·<span>{fmtDuration(runDuration(m))}</span>
             {m.tags?.map((t: string) => <span key={t} className="tag">{t}</span>)}
+            {m.benchmark && <Link to={`/benchmarks/${m.benchmark}?tab=proposals&base=${m.id}`} className="small">Propose a change from this run →</Link>}
           </div>
         </div>
         {best && (
@@ -109,6 +111,7 @@ export default function RunDetail() {
         onChange={setTab}
         tabs={[
           { id: "metrics", label: "Metrics", count: data.metric_keys.length },
+          { id: "hist", label: "Histograms", hidden: !m.files?.histograms },
           { id: "samples", label: "Samples", hidden: !m.files?.samples },
           { id: "arch", label: "Architecture", hidden: !m.files?.arch },
           { id: "layers", label: "Layers", hidden: !m.files?.layers },
@@ -123,6 +126,7 @@ export default function RunDetail() {
         ]}
       />
       {tab === "metrics" && <Metrics runId={m.id} live={live} />}
+      {tab === "hist" && <Histograms runId={m.id} live={live} />}
       {tab === "samples" && <Samples runId={m.id} />}
       {tab === "arch" && <Architecture runId={m.id} />}
       {tab === "layers" && <Layers runId={m.id} live={live} />}
@@ -215,20 +219,23 @@ export function Metrics({ runId, live }: { runId: string; live: boolean }) {
   const keys = Object.keys(series).sort();
   if (!data) return <Loading />;
   if (!keys.length) return <Empty>No metrics logged yet. Use <code>sx.log({"{"}"loss": loss{"}"}, step=step)</code>.</Empty>;
-  const groups = groupKeys(keys);
+  // in the rate view, metrics logged once or a few times (final/*) have no derivative: leave them out
+  const groups = groupKeys(view === "rate" ? keys.filter((k) => series[k].length >= 4) : keys);
   return (
     <div className="stack">
       <div className="row">
-        <Seg options={[{ id: "value", label: "Values" }, { id: "rate", label: "Improvement rate" }]} value={view} onChange={setView} />
+        <Seg options={[{ id: "value", label: "Values" }, { id: "rate", label: "Improvement rate" }]} value={view} onChange={setView} /><Info k="rate" />
         {view === "rate" && <span className="muted small">% change per 10 % of the run (trailing window); above 0 = still getting better</span>}
         <label className="row small muted">
           Smoothing
           <input type="range" min={0} max={0.99} step={0.01} value={smoothing} onChange={(e) => setSmoothing(Number(e.target.value))} />
           <span className="mono">{smoothing.toFixed(2)}</span>
         </label>
+        <Info k="smoothing" />
         <label className="row small muted">
           <input type="checkbox" checked={logY} onChange={(e) => setLogY(e.target.checked)} /> log y
         </label>
+        <Info k="logy" />
         {live && <span className="badge s-running"><span className="dot" />live</span>}
       </div>
       {Object.entries(groups).map(([g, ks]) => (
@@ -249,10 +256,10 @@ export function Metrics({ runId, live }: { runId: string; live: boolean }) {
               return (
                 <div key={k} className="panel">
                   <div className="chart-title">
-                    {k}
+                    <span style={{ color: "var(--text)" }}>{k}<Info k={k} /></span>
                     <span>last {fmtNum(last)}</span>
                   </div>
-                  {tr && <div className="small" style={{ color: TONE_COLOR[tr.tone], marginTop: -4, marginBottom: 2 }}>{tr.label}</div>}
+                  {tr && <div className="small" style={{ color: TONE_COLOR[tr.tone], marginTop: -4, marginBottom: 2 }}>{tr.label}<Info k="trend" /></div>}
                   {view === "rate" && !rate.length ? <Empty>Too few points.</Empty> : <Chart height={190} option={opt} />}
                 </div>
               );

@@ -1,10 +1,11 @@
 import { useMemo, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useApi } from "../api";
 import { base, Chart, PALETTE, theme } from "../components/Chart";
-import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Seg, Tabs } from "../components/ui";
+import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Seg, Tabs, Info } from "../components/ui";
 import DatasetRuns from "../components/DatasetRuns";
 import Knowledge from "../components/Knowledge";
+import Proposals from "../components/Proposals";
 import { fmtNum, shortParams } from "../fmt";
 
 export default function BenchmarkDetail() {
@@ -13,7 +14,8 @@ export default function BenchmarkDetail() {
   const { data, error } = useApi<any>(`/api/benchmarks/${id}${trials ? "?trials=1" : ""}`, 8000);
   const nav = useNavigate();
   const [axis, setAxis] = useState<"latency" | "energy">("latency");
-  const [tab, setTab] = useState<"knowledge" | "runs" | "leaderboard">("knowledge");
+  const [sp] = useSearchParams();
+  const [tab, setTab] = useState<"knowledge" | "proposals" | "runs" | "leaderboard">((sp.get("tab") as any) || "knowledge");
   if (error) return <div className="page"><ErrorBox error={error} /></div>;
   if (!data) return <Loading />;
   const b = data.benchmark;
@@ -36,8 +38,9 @@ export default function BenchmarkDetail() {
         </label>
       </div>
 
-      <Tabs tabs={[{ id: "knowledge", label: "Knowledge" }, { id: "runs", label: "All runs" }, { id: "leaderboard", label: "Leaderboard & devices" }]} value={tab} onChange={setTab} />
+      <Tabs tabs={[{ id: "knowledge", label: "Knowledge" }, { id: "proposals", label: "Proposals" }, { id: "runs", label: "All runs" }, { id: "leaderboard", label: "Leaderboard & devices" }]} value={tab} onChange={setTab} />
       {tab === "knowledge" && <Knowledge dataset={b.id} />}
+      {tab === "proposals" && <Proposals dataset={b.id} initialBase={sp.get("base") ?? undefined} />}
       {tab === "runs" && <DatasetRuns dataset={b.id} />}
       {tab === "leaderboard" && <>
       <div className="panel flush" style={{ marginBottom: 14 }}>
@@ -59,10 +62,10 @@ export default function BenchmarkDetail() {
                 </div>
               ),
             },
-            { key: "mean", label: "Mean", num: true, sort: (g: any) => g.mean, render: (g: any) => <strong>{fmtNum(g.mean)}</strong> },
-            { key: "std", label: "± std", num: true, render: (g: any) => fmtNum(g.std, 2) },
-            { key: "ci", label: "95% CI", num: true, render: (g: any) => (g.ci != null ? `± ${fmtNum(g.ci, 2)}` : "–") },
-            { key: "n", label: "n", num: true, sort: (g: any) => g.n, render: (g: any) => g.n },
+            { key: "mean", label: <>Mean<Info k="mean" /></>, num: true, sort: (g: any) => g.mean, render: (g: any) => <strong>{fmtNum(g.mean)}</strong> },
+            { key: "std", label: <>± std<Info k="std" /></>, num: true, render: (g: any) => fmtNum(g.std, 2) },
+            { key: "ci", label: <>95% CI<Info k="ci" /></>, num: true, render: (g: any) => (g.ci != null ? `± ${fmtNum(g.ci, 2)}` : "–") },
+            { key: "n", label: <>n<Info k="n" /></>, num: true, sort: (g: any) => g.n, render: (g: any) => g.n },
             {
               key: "plat",
               label: "Platforms",
@@ -77,7 +80,7 @@ export default function BenchmarkDetail() {
                 </div>
               ),
             },
-            { key: "level", label: "Level", sort: (g: any) => g.level, render: (g: any) => <Level l={g.level} title={LEVEL_TEXT[g.level]} /> },
+            { key: "level", label: <>Level<Info k="level" /></>, sort: (g: any) => g.level, render: (g: any) => <Level l={g.level} title={LEVEL_TEXT[g.level]} /> },
             { key: "todo", label: "To reach the next level", render: (g: any) => <span className="muted small">{g.todo?.[0] ?? (g.level === "L2" ? "verified" : "")}</span> },
           ]}
         />

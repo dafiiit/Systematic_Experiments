@@ -112,6 +112,29 @@ def _unit_stats(rows: Any) -> dict:
     }
 
 
+HIST_BINS = 40
+
+
+def histogram(t: Any, bins: int = HIST_BINS, max_n: int = 200_000) -> list | None:
+    """[lo, hi, counts] of a tensor's values (subsampled to ``max_n``), or None if empty / not finite."""
+    import torch
+
+    x = (t.detach() if isinstance(t, torch.Tensor) else torch.as_tensor(__import__("numpy").asarray(t, dtype="float32"))).reshape(-1)
+    if x.numel() == 0:
+        return None
+    if x.numel() > max_n:
+        x = x[torch.randint(0, x.numel(), (max_n,), device=x.device)]
+    x = x.float().cpu()
+    x = x[torch.isfinite(x)]
+    if x.numel() == 0:
+        return None
+    lo, hi = float(x.min()), float(x.max())
+    if hi <= lo:
+        hi = lo + 1e-12
+    counts = torch.histc(x, bins=bins, min=lo, max=hi)
+    return [lo, hi, [int(c) for c in counts.tolist()]]
+
+
 class Watcher:
     """Hooks a model and periodically records per-layer training dynamics."""
 
@@ -124,6 +147,8 @@ class Watcher:
         if path is None and self.run is None:
             raise RuntimeError("sx.watch needs an active run (call sx.init first) or an explicit path")
         self.path = Path(path) if path else self.run.dir / "layers.jsonl"
+        self.hist_path = self.path.with_name("histograms.jsonl")
+        self._hist: dict[str, list] = {}
         self.layers = _weight_layers(model)
         self.succ = _successors(self.layers)
         self.iter = 0
@@ -148,8 +173,16 @@ class Watcher:
         self._armed = self.iter == 1 or self.iter % self.every == 0
         if self._armed:
             self._rec = {}
+            self._hist = {}
             for name, mod in self.layers:
                 w = mod.weight.detach()
+                h = histogram(w)
+                if h:
+                    self._hist[f"{name}/weights"] = h
+                if getattr(mod, "bias", None) is not None:
+                    hb = histogram(mod.bias)
+                    if hb:
+                        self._hist[f"{name}/biases"] = hb
                 r = self._rec.setdefault(name, {})
                 wn = float(w.norm())
                 r["w_norm"] = wn
@@ -165,6 +198,9 @@ class Watcher:
                 r = self._rec.setdefault(name, {})
                 o = out.detach()
                 r["act_mean"], r["act_std"] = float(o.mean()), float(o.float().std())
+                h = histogram(o)
+                if h:
+                    self._hist[f"{name}/activations"] = h
                 if name not in self.succ:
                     r.update(_unit_stats(_rows(_unit_view(o, "conv", 1, o.shape[1]))))
 
@@ -183,6 +219,9 @@ class Watcher:
                 r = self._rec.setdefault(name, {})
                 gn = float(g.detach().norm())
                 r["g_norm"] = gn
+                h = histogram(g)
+                if h:
+                    self._hist[f"{name}/gradients"] = h
                 if r.get("w_norm"):
                     r["g_ratio"] = gn / r["w_norm"]
 
@@ -204,6 +243,10 @@ class Watcher:
             line = {"iter": self.iter, "step": step, "t": time.time(), "layers": self._rec}
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(dumps(line) + "\n")
+            if self._hist:
+                with open(self.hist_path, "a", encoding="utf-8") as f:
+                    f.write(dumps({"iter": self.iter, "step": step, "h": self._hist}) + "\n")
+        self._hist = {}
         self._armed = False
         self._rec = {}
 
@@ -461,3 +504,26 @@ def read_layer_series(path: Path) -> dict:
         elif "layers" in d:
             series.append(d)
     return {"meta": meta, "series": series}
+
+
+def read_histograms(path: str | Path, max_slices: int = 60) -> dict:
+    """histograms.jsonl → {tag: [{x, lo, hi, counts}]} (x = step if logged, else iteration), thinned to ``max_slices``."""
+    import json
+
+    p = Path(path)
+    out: dict[str, list] = {}
+    if not p.exists():
+        return out
+    for line in p.read_text().splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        x = d.get("step") if d.get("step") is not None else d.get("iter")
+        for tag, h in d.get("h", {}).items():
+            out.setdefault(tag, []).append({"x": x, "lo": h[0], "hi": h[1], "counts": h[2]})
+    for tag, sl in out.items():
+        if len(sl) > max_slices:
+            idx = sorted({round(i * (len(sl) - 1) / (max_slices - 1)) for i in range(max_slices)})
+            out[tag] = [sl[i] for i in idx]
+    return out

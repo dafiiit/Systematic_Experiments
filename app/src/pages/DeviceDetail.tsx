@@ -1,8 +1,8 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { useApi } from "../api";
+import { get, post, useApi } from "../api";
 import { base, Chart, PALETTE, theme } from "../components/Chart";
-import { DataTable, Empty, ErrorBox, Loading, RunLink } from "../components/ui";
+import { DataTable, Empty, ErrorBox, Info, Loading, RunLink } from "../components/ui";
 import { fmtNum, fmtPct } from "../fmt";
 import { EvalsTable } from "./RunDetail";
 
@@ -12,7 +12,18 @@ const catColor = (c: string) => PALETTE[CATS.indexOf(c) >= 0 ? CATS.indexOf(c) %
 export default function DeviceDetail() {
   const { id } = useParams();
   const [params] = useSearchParams();
-  const { data, error } = useApi<any>(`/api/devices/${id}`);
+  const { data, error, reload } = useApi<any>(`/api/devices/${id}`);
+  const [cal, setCal] = useState<any>(null);
+  useEffect(() => {
+    if (cal?.status !== "running") return;
+    const t = setInterval(async () => {
+      const s = await get("/api/devices/calibrate");
+      setCal(s);
+      if (s.status !== "running") reload();
+    }, 2000);
+    return () => clearInterval(t);
+  }, [cal?.status]);
+  const calibrate = async () => setCal(await post("/api/devices/calibrate"));
   const profileId = params.get("profile");
   if (error) return <div className="page"><ErrorBox error={error} /></div>;
   if (!data) return <Loading />;
@@ -32,7 +43,14 @@ export default function DeviceDetail() {
 
       <div className="grid g3" style={{ marginBottom: 14 }}>
         <div className="panel">
-          <h2>Measured peaks</h2>
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <h2 style={{ margin: 0 }}>Measured peaks<Info k="calibrate" /></h2>
+            <button className={d.peaks ? "" : "primary"} disabled={cal?.status === "running"} onClick={calibrate}>
+              {cal?.status === "running" ? `Calibrating… ${Math.round((Date.now() / 1000) - cal.started)} s` : d.peaks ? "Re-calibrate" : "Calibrate now"}
+            </button>
+          </div>
+          {cal?.status === "failed" && <div className="error small">{cal.error}</div>}
+          {cal?.status === "running" && <div className="muted small">Measuring matmul throughput and memory bandwidth (about a minute; other training on this machine slows it down and lowers the numbers).</div>}
           {d.peaks ? (
             <table>
               <thead><tr><th>Accel.</th><th className="num">GFLOP/s</th><th className="num">GB/s</th><th className="num">Ridge</th></tr></thead>
@@ -43,9 +61,9 @@ export default function DeviceDetail() {
               </tbody>
             </table>
           ) : (
-            <Empty>Run <code>sx device calibrate</code> to measure matmul throughput and memory bandwidth. Needed for the roofline view.</Empty>
+            <Empty>Not measured yet. Click <strong>Calibrate now</strong> (or run <code>sx device calibrate</code>) to measure matmul throughput and memory bandwidth, needed for the roofline view.</Empty>
           )}
-          <div className="muted small" style={{ marginTop: 8 }}>Ridge = FLOP/byte above which an op is compute-bound on this accelerator.</div>
+          <div className="muted small" style={{ marginTop: 8 }}>Ridge = FLOP/byte above which an op is compute-bound on this accelerator.<Info k="roofline" /></div>
         </div>
         <div className="panel span2">
           <h2>Where inference time goes ({data.profiles.length} profiles)</h2>

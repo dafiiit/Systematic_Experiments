@@ -1,6 +1,7 @@
 import { marked } from "marked";
 import { ReactNode, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import { explain } from "../glossary";
 
 export function Status({ s }: { s?: string | null }) {
   const st = s ?? "unknown";
@@ -174,12 +175,32 @@ export function DataTable<R>({
   );
 }
 
-export function Stat({ label, value, hint }: { label: string; value: ReactNode; hint?: ReactNode }) {
+export function Stat({ label, value, hint, info }: { label: string; value: ReactNode; hint?: ReactNode; info?: string }) {
   return (
     <div className="panel stat">
-      <div className="label">{label}</div>
+      <div className="label">{label}{info && <Info k={info} />}</div>
       <div className="value">{value}</div>
       {hint && <div className="hint">{hint}</div>}
     </div>
+  );
+}
+
+/** A small ⓘ button next to a metric or term; click for a plain-language explanation. */
+export function Info({ k, entry }: { k?: string; entry?: { title: string; text: string; read?: string } | null }) {
+  const [open, setOpen] = useState(false);
+  const e = entry ?? (k ? explain(k) : null);
+  if (!e) return null;
+  return (
+    <span className="info-wrap" onClick={(ev) => ev.stopPropagation()}>
+      <button type="button" className="info-btn" aria-label={`What is ${e.title}?`} onClick={() => setOpen((o) => !o)}>i</button>
+      {open && (
+        <span className="info-pop" role="dialog">
+          <strong>{e.title}</strong>
+          <span>{e.text}</span>
+          {e.read && <span className="info-read"><em>How to read it:</em> {e.read}</span>}
+          <button type="button" className="link small" onClick={() => setOpen(false)}>close</button>
+        </span>
+      )}
+    </span>
   );
 }
