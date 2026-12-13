@@ -19,9 +19,10 @@ import time
 from pathlib import Path
 
 from .store import Store
+from .sync import id_suffix
 
 STATUSES = ("established", "likely", "hypothesis", "refuted", "open")
-_REF = re.compile(r"\b(run-\d{4,}|sweep-\d{4,})\b")
+_REF = re.compile(r"\b((?:run|sweep)-\d{4,}(?:-[a-z0-9]{1,12})?)\b")
 
 
 def _path(store: Store, dataset: str) -> Path:
@@ -56,9 +57,9 @@ def _clean(e: dict) -> dict:
 
 def add(store: Store, dataset: str, entry: dict) -> dict:
     entries = load(store, dataset)
-    n = max([int(x["id"].split("-")[1]) for x in entries if x.get("id", "").startswith("k-")] + [0]) + 1
+    n = max([int(x["id"].split("-")[1]) if x.get("id", "").split("-")[1:2] and x["id"].split("-")[1].isdigit() else 0 for x in entries if x.get("id", "").startswith("k-")] + [0]) + 1
     now = time.time()
-    e = {"id": f"k-{n}", **_clean(entry), "created": now, "updated": now}
+    e = {"id": f"k-{n}{id_suffix(store)}", **_clean(entry), "created": now, "updated": now}
     entries.append(e)
     _save(store, dataset, entries)
     return e

@@ -78,6 +78,22 @@ The same quality function runs on every runtime (`torch` on cpu/mps/cuda, `onnxr
 
   The app uses the Python interpreter recorded in `~/.sx/config.json` by `sx init` (override with `SX_PYTHON`) and opens the most recent workspace. Switch projects in Settings.
 
+## Using several machines
+
+A workspace can be shared through any git remote, e.g. a private GitHub repository. Runs, metrics,
+samples, notes, proposals and sweeps are shared (usually tens of MB); checkpoints and the SQLite index stay local.
+
+```bash
+sx sync init --remote git@github.com:you/my-experiments.git --device mac   # first machine, empty repo
+sx sync init --remote git@github.com:you/my-experiments.git --device pc    # each other machine (empty .sx)
+sx sync                                                                    # exchange results, any time
+```
+
+New ids get the device tag (`run-0244-mac`, `run-0244-pc`), so machines never collide. JSON files
+(notes, proposals, manifests) merge entry by entry. `--checkpoints-dir <folder>` mirrors checkpoints into a
+folder another service syncs (Google Drive for desktop); runs fetch missing checkpoints from it. The app has a
+*Sync now* button under Settings.
+
 ## Example
 
 [`examples/spirals`](examples/spirals) trains a small MLP on a synthetic 3-class dataset and shows the full workflow: sweeps, seeds, resume, eval and profiling.

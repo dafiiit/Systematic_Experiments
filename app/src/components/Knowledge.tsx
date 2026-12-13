@@ -19,8 +19,8 @@ function StatusChip({ s }: { s: string }) {
 
 /** A reference: run or sweep (linked, with its status / best value), URL, arXiv id or free-text citation. */
 function Ref({ r, info }: { r: string; info?: any }) {
-  if (/^run-\d+$/.test(r)) return <Link className="chip mono" to={`/runs/${r}`} title={info?.name ?? ""}>{r}{info?.best != null && <span className="muted"> · {fmtNum(info.best)}</span>}</Link>;
-  if (/^sweep-\d+$/.test(r)) return <Link className="chip mono" to={`/sweeps/${r}`}>{r}{info?.name && <span className="muted"> · {info.name}</span>}</Link>;
+  if (/^run-\d+(-[a-z0-9]+)?$/.test(r)) return <Link className="chip mono" to={`/runs/${r}`} title={info?.name ?? ""}>{r}{info?.best != null && <span className="muted"> · {fmtNum(info.best)}</span>}</Link>;
+  if (/^sweep-\d+(-[a-z0-9]+)?$/.test(r)) return <Link className="chip mono" to={`/sweeps/${r}`}>{r}{info?.name && <span className="muted"> · {info.name}</span>}</Link>;
   const arxiv = r.match(/^arxiv:\s*(\S+)$/i);
   const url = arxiv ? `https://arxiv.org/abs/${arxiv[1]}` : /^https?:\/\//.test(r) ? r : null;
   if (url) return <a className="chip" href={url} target="_blank" rel="noreferrer" title={url}>📄 {arxiv ? `arXiv ${arxiv[1]}` : url.replace(/^https?:\/\/(www\.)?/, "").slice(0, 48)}</a>;
@@ -29,7 +29,7 @@ function Ref({ r, info }: { r: string; info?: any }) {
 
 /** Markdown with run-0123 / sweep-0004 turned into app links. */
 function Body({ text }: { text: string }) {
-  const linked = text.replace(/\b(run-\d{4,})\b/g, "[$1](#/runs/$1)").replace(/\b(sweep-\d{4,})\b/g, "[$1](#/sweeps/$1)");
+  const linked = text.replace(/\b(run-\d{4,}(?:-[a-z0-9]{1,12})?)\b/g, "[$1](#/runs/$1)").replace(/\b(sweep-\d{4,}(?:-[a-z0-9]{1,12})?)\b/g, "[$1](#/sweeps/$1)");
   return <Markdown text={linked} />;
 }
 

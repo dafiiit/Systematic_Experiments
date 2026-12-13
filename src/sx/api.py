@@ -739,6 +739,24 @@ def run_config(api: Api, q: dict, body: Any, rid: str) -> dict:
     return {"run": rid, "config": (api.store.load_manifest(rid) or {}).get("config") or {}}
 
 
+@route("GET", "/api/sync")
+def sync_status(api: Api, q: dict, body: Any) -> dict:
+    from . import sync
+
+    return sync.status(api.store)
+
+
+@route("POST", "/api/sync")
+def sync_now(api: Api, q: dict, body: Any) -> dict:
+    from . import sync
+
+    try:
+        r = sync.sync(api.store)
+    except RuntimeError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, **r, "status": sync.status(api.store)}
+
+
 _calib: dict = {"status": "idle"}
 
 

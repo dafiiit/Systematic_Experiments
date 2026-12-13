@@ -28,7 +28,7 @@ function NewProposal({ dataset, initialBase, best, onDone }: { dataset: string; 
   const [seeds, setSeeds] = useState("0");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const { data: bc } = useApi<any>(base && /^run-\d+$/.test(base) ? `/api/runs/${base}/config` : null);
+  const { data: bc } = useApi<any>(base && /^run-\d+(-[a-z0-9]+)?$/.test(base) ? `/api/runs/${base}/config` : null);
   const baseCfg = useMemo(() => flat(bc?.config ?? {}), [bc]);
   const keys = Object.keys(baseCfg).filter((k) => k !== "seed").sort();
   const changes = Object.fromEntries(rows.filter((r) => r.k.trim()).map((r) => [r.k.trim(), parse(r.v)]));
@@ -131,7 +131,7 @@ export default function Proposals({ dataset, initialBase }: { dataset: string; i
               {Object.entries(p.changes ?? {}).map(([k, v]) => <span key={k} className="chip mono">{k} = {show(v)}</span>)}
               <span className="muted">· seeds {p.seeds.join(", ")} · {p.author} · {fmtAgo(p.created)}</span>
             </div>
-            {p.why && <div style={{ marginTop: 6 }}><Markdown text={p.why.replace(/\b(run-\d{4,})\b/g, "[$1](#/runs/$1)")} /></div>}
+            {p.why && <div style={{ marginTop: 6 }}><Markdown text={p.why.replace(/\b(run-\d{4,}(?:-[a-z0-9]{1,12})?)\b/g, "[$1](#/runs/$1)")} /></div>}
             {res.runs.length > 0 && (
               <div className="row small" style={{ gap: 10, flexWrap: "wrap", marginTop: 6 }}>
                 <span className="muted">Result:</span>

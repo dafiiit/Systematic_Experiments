@@ -256,7 +256,9 @@ class Store:
                 "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
                 (prefix, value),
             )
-        return f"{prefix}-{value:04d}"
+        from .sync import id_suffix
+
+        return f"{prefix}-{value:04d}{id_suffix(self)}"
 
     def _max_existing(self, prefix: str) -> int:
         folder = {"run": "runs", "sweep": "sweeps", "eval": "evals", "profile": "profiles"}.get(prefix)

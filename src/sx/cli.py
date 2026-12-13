@@ -353,6 +353,30 @@ def cmd_device(a: argparse.Namespace) -> None:
         print(json.dumps(register_device(store, detect_hardware()), indent=2, default=str))
 
 
+def cmd_sync(a: argparse.Namespace) -> None:
+    from . import sync
+
+    store = _store()
+    if a.action == "init":
+        r = sync.init(store, remote=a.remote, device=a.device, checkpoints_dir=a.checkpoints_dir)
+        print(f"shared workspace {r['root']} as device '{r['device']}'" + (f" with {r['remote']}" if r["remote"] else ""))
+        r = sync.sync(store, push=not a.no_push)
+    elif a.action == "status":
+        print(json.dumps(sync.status(store), indent=2))
+        return
+    else:
+        r = sync.sync(store, push=not a.no_push)
+    print(f"committed local changes: {'yes' if r['committed'] else 'none'}; received {len(r['received'])} runs"
+          + (f" ({', '.join(r['received'][:8])}{'…' if len(r['received']) > 8 else ''})" if r["received"] else "")
+          + f"; index: {r['reindexed']['runs']} runs" + ("; pushed" if r.get("pushed") else ""))
+    if r["conflicts"]:
+        print(f"kept this machine's version of {len(r['conflicts'])} files both sides changed: {', '.join(r['conflicts'][:6])}")
+    if r["skipped_large"]:
+        print(f"not shared (over {sync.MAX_FILE_MB} MB): {', '.join(r['skipped_large'])}")
+    if r["checkpoints_mirrored"]:
+        print(f"mirrored {r['checkpoints_mirrored']} checkpoints")
+
+
 def cmd_propose(a: argparse.Namespace) -> None:
     from . import proposals
     from .config import parse_cli_value
@@ -616,6 +640,20 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("gc", help="apply checkpoint retention")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_gc)
+
+    s = sub.add_parser("sync", help="share this workspace with other machines through a git remote (e.g. GitHub)")
+    s.add_argument("action", nargs="?", default="now", choices=["now", "init", "status"])
+    s.add_argument("--remote", help="init: git URL of an empty repository (first machine) or the shared one (others)")
+    s.add_argument("--device", help="init: short tag for this machine, added to new ids (e.g. mba, pc)")
+    s.add_argument("--checkpoints-dir", help="init: folder synced by e.g. Google Drive to mirror checkpoints into")
+    s.add_argument("--no-push", action="store_true")
+    s.set_defaults(fn=cmd_sync)
+
+    s = sub.add_parser("merge-json", help=argparse.SUPPRESS)
+    s.add_argument("base")
+    s.add_argument("ours")
+    s.add_argument("theirs")
+    s.set_defaults(fn=lambda a: sys.exit(__import__("sx.sync", fromlist=["merge_files"]).merge_files(a.base, a.ours, a.theirs)))
 
     s = sub.add_parser("propose", help="experiment proposals: a base run + config changes + reasoning, run from the app or here")
     s.add_argument("action", choices=["list", "add", "run", "start", "settings"])

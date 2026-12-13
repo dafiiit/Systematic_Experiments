@@ -452,7 +452,9 @@ def _parse_ref(ref: str, store: Store) -> tuple[str, int | None]:
 
 def resolve_checkpoint(store: Store, run_id: str, step: int | None) -> dict:
     m = store.load_manifest(run_id) or {}
-    kept = [c for c in m.get("checkpoints", []) if (store.run_dir(run_id) / c["path"]).exists()]
+    from .sync import fetch_checkpoint
+
+    kept = [c for c in m.get("checkpoints", []) if (store.run_dir(run_id) / c["path"]).exists() or fetch_checkpoint(store, run_id, c["path"])]
     if not kept:
         raise FileNotFoundError(f"{run_id} has no checkpoints on disk (deleted by retention? pin checkpoints you will reuse: sx pin {run_id})")
     if step is None:

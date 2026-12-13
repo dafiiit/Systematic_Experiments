@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import apply_overrides
-from .store import Store, read_json, write_json
+from .store import Store
+from .store import read_json, write_json
+from .sync import id_suffix
 
 STATUSES = ("proposed", "queued", "running", "done", "failed", "stopped", "rejected")
 
@@ -84,9 +86,9 @@ def config_for(store: Store, p: dict) -> dict:
 
 def add(store: Store, ds: str, p: dict) -> dict:
     items = load(store, ds)
-    n = max([int(x["id"].split("-")[1]) for x in items] + [0]) + 1
+    n = max([int(x["id"].split("-")[1]) if x.get("id", "").split("-")[1:2] and x["id"].split("-")[1].isdigit() else 0 for x in items] + [0]) + 1
     seeds = p.get("seeds") or [0]
-    item = {"id": f"p-{n}", "title": (p.get("title") or "").strip() or "(untitled)", "why": p.get("why") or "",
+    item = {"id": f"p-{n}{id_suffix(store)}", "title": (p.get("title") or "").strip() or "(untitled)", "why": p.get("why") or "",
             "base": p.get("base") or None, "changes": dict(p.get("changes") or {}), "seeds": [int(s) for s in seeds],
             "status": "proposed", "runs": [], "author": p.get("author") or "you", "refs": list(p.get("refs") or []),
             "created": time.time(), "updated": time.time()}

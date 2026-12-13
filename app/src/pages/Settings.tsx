@@ -1,10 +1,24 @@
 import { useState } from "react";
 import { isTauri, post, useApi } from "../api";
 import { ErrorBox, Loading } from "../components/ui";
-import { fmtBytes } from "../fmt";
+import { fmtAgo, fmtBytes } from "../fmt";
 
 export default function Settings() {
   const { data, error, reload } = useApi<any>("/api/info");
+  const { data: sync, reload: reloadSync } = useApi<any>("/api/sync");
+  const [syncing, setSyncing] = useState(false);
+  const syncNow = () =>
+    run(async () => {
+      setSyncing(true);
+      try {
+        const r = await post("/api/sync", {});
+        if (!r.ok) throw new Error(r.error);
+        reloadSync();
+        return `Synced: ${r.committed ? "sent local changes" : "nothing new to send"}, received ${r.received.length} runs${r.conflicts.length ? `, kept this machine's version of ${r.conflicts.length} files changed on both` : ""}${r.skipped_large.length ? `, ${r.skipped_large.length} files too large to share` : ""}${r.checkpoints_mirrored ? `, mirrored ${r.checkpoints_mirrored} checkpoints` : ""}.`;
+      } finally {
+        setSyncing(false);
+      }
+    });
   const [msg, setMsg] = useState<string | null>(null);
   const [path, setPath] = useState("");
   const [err, setErr] = useState<string | null>(null);
@@ -58,6 +72,33 @@ export default function Settings() {
             <button onClick={() => switchTo(path)} disabled={!path}>Open project</button>
           </div>
           <div className="muted small" style={{ marginTop: 6 }}>Projects appear here after <code>sx init</code> or their first run.</div>
+        </div>
+        <div className="panel">
+          <h2>Sharing between machines</h2>
+          {!sync ? <Loading /> : sync.shared ? (
+            <>
+              <dl className="kv" style={{ marginBottom: 10 }}>
+                <dt>Remote</dt><dd className="mono" style={{ overflowWrap: "anywhere" }}>{sync.remote ?? "none (local history only)"}</dd>
+                <dt>This machine</dt><dd className="mono">{sync.device} <span className="muted">(suffix of new run ids)</span></dd>
+                <dt>Unsent changes</dt><dd>{sync.local_changes} files{sync.ahead ? `, ${sync.ahead} commits not pushed` : ""}</dd>
+                {sync.last_commit && <><dt>Last sync</dt><dd>{fmtAgo(sync.last_commit.time)} · <span className="muted">{sync.last_commit.message}</span></dd></>}
+                <dt>Checkpoints</dt><dd className="mono" style={{ overflowWrap: "anywhere" }}>{sync.checkpoints_dir ? `mirrored to ${sync.checkpoints_dir}` : <span className="muted">stay on each machine</span>}</dd>
+              </dl>
+              <button className="primary" disabled={syncing} onClick={syncNow}>{syncing ? "Syncing…" : "Sync now"}</button>
+              <div className="muted small" style={{ marginTop: 6 }}>Sends this machine's new runs, notes and proposals and receives the other machines'. Also <code>sx sync</code>.</div>
+            </>
+          ) : (
+            <div className="small">
+              <p>This workspace lives only on this machine. To use it on another one, share it through a git repository (e.g. a private GitHub repo; checkpoints are not uploaded):</p>
+              <ol style={{ paddingLeft: 18, lineHeight: 1.7 }}>
+                <li>Create an <strong>empty</strong> repository on GitHub.</li>
+                <li>Here: <code>sx sync init --remote git@github.com:you/repo.git --device mac</code></li>
+                <li>Other machine: install sx, clone the project, then the same command with another <code>--device</code> (e.g. <code>pc</code>).</li>
+                <li>Then press <em>Sync now</em> here or run <code>sx sync</code> whenever you want to exchange results.</li>
+              </ol>
+              <p className="muted">Optional: <code>--checkpoints-dir "~/Library/CloudStorage/GoogleDrive-…/My Drive/sx-checkpoints"</code> mirrors checkpoints into Google Drive; runs fetch missing ones from there.</p>
+            </div>
+          )}
         </div>
         <div className="panel">
           <h2>Maintenance</h2>
