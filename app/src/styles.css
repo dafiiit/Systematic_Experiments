@@ -253,3 +253,5 @@ button.link.small { font-size: 12px; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 button.danger { color: var(--red); }
+.value-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.value-tiles .label { text-transform: none; letter-spacing: 0; }

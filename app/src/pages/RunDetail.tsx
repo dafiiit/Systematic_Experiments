@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { post, put, useApi } from "../api";
-import { Chart, lineOption } from "../components/Chart";
+import { base, Chart, lineOption, PALETTE, theme } from "../components/Chart";
 import { DataTable, Empty, ErrorBox, Level, LEVEL_TEXT, Loading, Info, Markdown, RunLink, Seg, Status, Tabs } from "../components/ui";
 import { fmtBytes, fmtDate, fmtDuration, fmtNum, runDuration } from "../fmt";
 import Layers from "../components/Layers";
@@ -238,10 +238,15 @@ export function Metrics({ runId, live }: { runId: string; live: boolean }) {
         <Info k="logy" />
         {live && <span className="badge s-running"><span className="dot" />live</span>}
       </div>
-      {Object.entries(groups).map(([g, ks]) => (
+      {Object.entries(groups).map(([g, all]) => {
+        // a metric logged once (final/*, per-class results) is a number, not a curve
+        const ks = all.filter((k) => series[k].length > 1);
+        const singles = all.filter((k) => series[k].length === 1);
+        return (
         <div key={g}>
           <h3>{g}</h3>
-          <div className="chart-grid">
+          {singles.length > 0 && (singles.length >= 6 ? <ValueBars group={g} keys={singles} series={series} /> : <ValueTiles keys={singles} series={series} />)}
+          {ks.length > 0 && <div className="chart-grid">
             {ks.map((k) => {
               const pts = series[k].map((p: any) => [p[0], p[1]]) as [number, number][];
               const last = pts.length ? pts[pts.length - 1][1] : null;
@@ -264,9 +269,60 @@ export function Metrics({ runId, live }: { runId: string; live: boolean }) {
                 </div>
               );
             })}
-          </div>
+          </div>}
         </div>
-      ))}
+        );
+      })}
+    </div>
+  );
+}
+
+/** A few single values (e.g. final/*): one tile each. */
+function ValueTiles({ keys, series }: { keys: string[]; series: Record<string, any[]> }) {
+  return (
+    <div className="value-tiles">
+      {keys.map((k) => {
+        const [step, v] = series[k][0];
+        return (
+          <div key={k} className="panel stat">
+            <div className="label mono">{k}<Info k={k} /></div>
+            <div className="value">{fmtNum(v)}</div>
+            <div className="hint">at step {step}</div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Many single values of one kind (per class / per keypoint): one sorted bar chart. */
+function ValueBars({ group, keys, series }: { group: string; keys: string[]; series: Record<string, any[]> }) {
+  const rows = keys.map((k) => ({ k, name: k.slice(group.length + 1) || k, v: series[k][0][1] as number })).sort((a, b) => a.v - b.v);
+  const vals = rows.map((r) => r.v);
+  const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+  const option = useMemo(() => {
+    const b = base();
+    const t = theme();
+    return {
+      ...b,
+      grid: { left: 8, right: 56, top: 8, bottom: 8, containLabel: true },
+      tooltip: { ...(b.tooltip as any), trigger: "axis", axisPointer: { type: "shadow" }, valueFormatter: (v: any) => fmtNum(v, 4) },
+      xAxis: { ...(b.xAxis as any), type: "value", min: Math.min(0, ...vals), max: Math.max(...vals) <= 1 && Math.min(...vals) >= 0 ? 1 : undefined },
+      yAxis: { ...(b.yAxis as any), type: "category", data: rows.map((r) => r.name), axisLabel: { ...(b.yAxis as any).axisLabel, fontFamily: "var(--mono)" } },
+      series: [{
+        type: "bar", data: rows.map((r) => r.v), barMaxWidth: 14, itemStyle: { color: PALETTE[0] },
+        label: { show: true, position: "right", color: t.text2, fontSize: 11, formatter: (p: any) => fmtNum(p.value, 3) },
+        markLine: { silent: true, symbol: "none", lineStyle: { color: t.text3, type: "dashed" }, label: { color: t.text3, formatter: `mean ${fmtNum(mean, 3)}` }, data: [{ xAxis: mean }] },
+      }],
+    } as any;
+  }, [keys, series]);
+  return (
+    <div className="panel" style={{ maxWidth: 760 }}>
+      <div className="chart-title">
+        <span style={{ color: "var(--text)" }}>{group}/* · {rows.length} values, sorted</span>
+        <span>min {fmtNum(vals[0], 3)} · mean {fmtNum(mean, 3)} · max {fmtNum(vals[vals.length - 1], 3)}</span>
+      </div>
+      <Chart height={24 + rows.length * 20} option={option} />
     </div>
   );
 }
