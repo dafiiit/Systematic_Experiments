@@ -1,6 +1,6 @@
 import { HashRouter, NavLink, Route, Routes } from "react-router-dom";
-import { isTauri, useApi } from "./api";
-import { useDataset } from "./dataset";
+import { isTauri, post, useApi } from "./api";
+import { setDataset, useDataset } from "./dataset";
 import BenchmarkDetail from "./pages/BenchmarkDetail";
 import Benchmarks from "./pages/Benchmarks";
 import Compare from "./pages/Compare";
@@ -34,6 +34,16 @@ function Icon({ d }: { d: string }) {
   );
 }
 
+/** "…/i2dl-ex10/.sx" → "i2dl-ex10" */
+const wsName = (w: string) => w.replace(/\/\.sx\/?$/, "").split("/").pop() || w;
+
+async function switchWorkspace(path: string) {
+  await post("/api/workspace", { path });
+  setDataset(""); // datasets belong to a workspace
+  window.location.hash = "#/";
+  window.location.reload();
+}
+
 function Sidebar() {
   const { data } = useApi<any>("/api/info");
   const { data: bs } = useApi<any>("/api/benchmarks", 30000);
@@ -47,6 +57,14 @@ function Sidebar() {
           <small>Experiments</small>
         </div>
       </div>
+      {(data?.workspaces?.length ?? 0) > 1 && (
+        <div className="dataset-pick">
+          <div className="nav-section" style={{ margin: "0 0 4px" }}>Workspace</div>
+          <select value={data.workspace} onChange={(e) => switchWorkspace(e.target.value)} title={data.workspace}>
+            {data.workspaces.map((w: string) => <option key={w} value={w}>{wsName(w)}</option>)}
+          </select>
+        </div>
+      )}
       <div className="dataset-pick">
         <div className="nav-section" style={{ margin: "0 0 4px" }}>Dataset</div>
         <select value={ds} onChange={(e) => setDs(e.target.value)}>
