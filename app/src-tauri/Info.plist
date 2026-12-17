@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- sx sync talks to git remotes over ssh; a remote on the home network (e.g. another PC) needs the
+       Local Network permission, which macOS only asks for when the app says why. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Systematic Experiments syncs your experiments with your other machines over the local network (sx sync).</string>
+</dict>
+</plist>

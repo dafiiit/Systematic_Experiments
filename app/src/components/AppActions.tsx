@@ -70,6 +70,7 @@ export function SyncButton() {
         </svg>
         {busy ? "Syncing…" : failed ? "Sync failed, retry" : "Sync"}
       </button>
+      {failed && !busy && <div className="error small" style={{ marginTop: 4, padding: "4px 6px", maxHeight: 90, overflow: "auto", textAlign: "left" }}>{job.result?.error}</div>}
       <div className="muted">
         {busy ? "exchanging results" : last ? `last ${fmtAgo(last)}` : "never synced"}
         {auto ? ` · auto every ${auto} min` : ""}

@@ -759,7 +759,14 @@ def sync_now(api: Api, q: dict, body: Any) -> dict:
         try:
             r = {"ok": True, **sync.sync(api.store)}
         except Exception as e:  # noqa: BLE001
-            r = {"ok": False, "error": str(e)}
+            import traceback
+
+            r = {"ok": False, "error": f"{type(e).__name__}: {e}" if not isinstance(e, RuntimeError) else str(e)}
+            try:  # the desktop app has no console: keep the reason where it can be found
+                with open(Path.home() / ".sx" / "sync-errors.log", "a", encoding="utf-8") as f:
+                    f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')}\n{traceback.format_exc()}\n")
+            except OSError:
+                pass
         finally:
             api._metric_cache.clear()
         _sync_job.clear()
