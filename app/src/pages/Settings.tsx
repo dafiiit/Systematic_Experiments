@@ -2,6 +2,7 @@ import { useState } from "react";
 import { isTauri, post, useApi } from "../api";
 import { ErrorBox, Loading } from "../components/ui";
 import { fmtAgo, fmtBytes } from "../fmt";
+import { AUTO_OPTIONS, getAutoSync, setAutoSync, syncSummary, UpdatePanel } from "../components/AppActions";
 
 export default function Settings() {
   const { data, error, reload } = useApi<any>("/api/info");
@@ -14,11 +15,12 @@ export default function Settings() {
         const r = await post("/api/sync", {});
         if (!r.ok) throw new Error(r.error);
         reloadSync();
-        return `Synced: ${r.committed ? "sent local changes" : "nothing new to send"}, received ${r.received.length} runs${r.conflicts.length ? `, kept this machine's version of ${r.conflicts.length} files changed on both` : ""}${r.skipped_large.length ? `, ${r.skipped_large.length} files too large to share` : ""}${r.checkpoints_mirrored ? `, mirrored ${r.checkpoints_mirrored} checkpoints` : ""}.`;
+        return syncSummary(r);
       } finally {
         setSyncing(false);
       }
     });
+  const [auto, setAuto] = useState(getAutoSync());
   const [msg, setMsg] = useState<string | null>(null);
   const [path, setPath] = useState("");
   const [err, setErr] = useState<string | null>(null);
@@ -85,7 +87,13 @@ export default function Settings() {
                 <dt>Checkpoints</dt><dd className="mono" style={{ overflowWrap: "anywhere" }}>{sync.checkpoints_dir ? `mirrored to ${sync.checkpoints_dir}` : <span className="muted">stay on each machine</span>}</dd>
               </dl>
               <button className="primary" disabled={syncing} onClick={syncNow}>{syncing ? "Syncing…" : "Sync now"}</button>
-              <div className="muted small" style={{ marginTop: 6 }}>Sends this machine's new runs, notes and proposals and receives the other machines'. Also <code>sx sync</code>.</div>
+              <div className="muted small" style={{ marginTop: 6 }}>Sends this machine's new runs, notes and proposals and receives the other machines'. Also <code>sx sync</code> or the <em>Sync</em> button in the sidebar.</div>
+              <div className="row" style={{ marginTop: 10 }}>
+                <label className="small">Sync automatically while the app is open</label>
+                <select value={auto} onChange={(e) => { const v = Number(e.target.value); setAuto(v); setAutoSync(v); }}>
+                  {AUTO_OPTIONS.map((m) => <option key={m} value={m}>{m ? `every ${m} min` : "off"}</option>)}
+                </select>
+              </div>
             </>
           ) : (
             <div className="small">
@@ -99,6 +107,10 @@ export default function Settings() {
               <p className="muted">Optional: <code>--checkpoints-dir "~/Library/CloudStorage/GoogleDrive-…/My Drive/sx-checkpoints"</code> mirrors checkpoints into Google Drive; runs fetch missing ones from there.</p>
             </div>
           )}
+        </div>
+        <div className="panel">
+          <h2>App updates</h2>
+          <UpdatePanel />
         </div>
         <div className="panel">
           <h2>Maintenance</h2>

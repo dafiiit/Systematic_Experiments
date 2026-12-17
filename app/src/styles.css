@@ -245,3 +245,11 @@ button.link.small { font-size: 12px; }
 .info-pop strong { color: var(--text); font-size: 13px; }
 .info-read { color: var(--text-2); }
 .info-pop .link { align-self: flex-end; }
+
+/* sidebar actions: sync, update */
+.side-action { padding: 6px 8px 4px; font-size: 11px; }
+.side-action button { width: 100%; display: flex; align-items: center; justify-content: center; gap: 6px; }
+.side-action .muted { margin-top: 4px; text-align: center; }
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+button.danger { color: var(--red); }

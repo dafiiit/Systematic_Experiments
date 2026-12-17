@@ -112,6 +112,9 @@ def serve_stdio(store: Store) -> None:
     Response: {"id": 1, "status": 200, "data": {...}}
     Anything the API code prints goes to stderr so stdout stays a clean channel.
     """
+    from . import selfupdate
+
+    selfupdate.mode["kind"] = "stdio"
     out = sys.stdout
     sys.stdout = sys.stderr
     api = Api(store)

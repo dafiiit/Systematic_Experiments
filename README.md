@@ -97,7 +97,12 @@ sx sync                                                                    # exc
 New ids get the device tag (`run-0244-mac`, `run-0244-pc`), so machines never collide. JSON files
 (notes, proposals, manifests) merge entry by entry. `--checkpoints-dir <folder>` mirrors checkpoints into a
 folder another service syncs (Google Drive for desktop); runs fetch missing checkpoints from it. The app has a
-*Sync now* button under Settings.
+*Sync* button in the sidebar and syncs on its own every 15 minutes while it is open (change or turn off under Settings).
+
+**Updating sx:** the app checks every 30 minutes whether the branch this sx checkout follows has new commits and then
+shows *Update available* in the sidebar. *Download and install* (Settings → App updates) pulls them, reinstalls
+dependencies if they changed, rebuilds the UI (needs Node.js 20+) and on macOS rebuilds and reinstalls the app bundle
+(needs Rust); *Restart* then brings the app up on the new version.
 
 ## Example
 

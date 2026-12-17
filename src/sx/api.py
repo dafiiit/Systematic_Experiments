@@ -739,22 +739,70 @@ def run_config(api: Api, q: dict, body: Any, rid: str) -> dict:
     return {"run": rid, "config": (api.store.load_manifest(rid) or {}).get("config") or {}}
 
 
+_sync_job: dict = {"status": "idle"}
+_sync_lock = threading.Lock()
+
+
 @route("GET", "/api/sync")
 def sync_status(api: Api, q: dict, body: Any) -> dict:
     from . import sync
 
-    return sync.status(api.store)
+    return {**sync.status(api.store), "job": dict(_sync_job)}
 
 
 @route("POST", "/api/sync")
 def sync_now(api: Api, q: dict, body: Any) -> dict:
+    """Sync now; with {"background": true} return at once and report through GET /api/sync's "job"."""
     from . import sync
 
+    def work() -> dict:
+        try:
+            r = {"ok": True, **sync.sync(api.store)}
+        except Exception as e:  # noqa: BLE001
+            r = {"ok": False, "error": str(e)}
+        finally:
+            api._metric_cache.clear()
+        _sync_job.clear()
+        _sync_job.update(status="done" if r["ok"] else "failed", ended=time.time(), result=r)
+        return r
+
+    with _sync_lock:
+        if _sync_job.get("status") == "running":
+            return {"ok": True, "job": dict(_sync_job)}
+        _sync_job.clear()
+        _sync_job.update(status="running", started=time.time())
+    if (body or {}).get("background"):
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True, "job": dict(_sync_job)}
+    r = work()
+    return {**r, "status": sync.status(api.store)}
+
+
+@route("GET", "/api/app/update")
+def app_update_check(api: Api, q: dict, body: Any) -> dict:
+    """Is a newer sx available on the branch this checkout tracks? (fetches at most every 10 min; ?force=1 now)"""
+    from . import selfupdate
+
+    if q.get("force"):
+        selfupdate._check.pop("fetched", None)
+    return {**selfupdate.check(fetch=q.get("fetch", "1") != "0"), "job": selfupdate.status()}
+
+
+@route("POST", "/api/app/update")
+def app_update_start(api: Api, q: dict, body: Any) -> dict:
+    from . import selfupdate
+
     try:
-        r = sync.sync(api.store)
+        return {"ok": True, "job": selfupdate.start_update()}
     except RuntimeError as e:
         return {"ok": False, "error": str(e)}
-    return {"ok": True, **r, "status": sync.status(api.store)}
+
+
+@route("POST", "/api/app/restart")
+def app_restart(api: Api, q: dict, body: Any) -> dict:
+    from . import selfupdate
+
+    return selfupdate.restart()
 
 
 _calib: dict = {"status": "idle"}

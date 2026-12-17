@@ -459,7 +459,7 @@ def cmd_ui(a: argparse.Namespace) -> None:
 
     store = _store()
     register_workspace(store.root)
-    serve_http(store, host=a.host, port=a.port, open_browser=not a.no_open)
+    serve_http(store, host=a.host, port=a.port, open_browser=not a.no_open and os.environ.pop("SX_NO_WINDOW", None) is None)
 
 
 def cmd_serve(a: argparse.Namespace) -> None:
@@ -562,6 +562,7 @@ def _web_app(port: int) -> None:
 
         webbrowser.open(url)
 
+    no_window = os.environ.pop("SX_NO_WINDOW", None) is not None  # restarted after an update: the window is still open
     with socket.socket() as sock:
         running = sock.connect_ex(("127.0.0.1", port)) == 0
     if running:  # a server from an earlier launch: just open another window
@@ -571,7 +572,8 @@ def _web_app(port: int) -> None:
 
     store = _app_store()
     register_workspace(store.root)
-    threading.Timer(0.5, open_window).start()
+    if not no_window:
+        threading.Timer(0.5, open_window).start()
     serve_http(store, port=port)
 
 

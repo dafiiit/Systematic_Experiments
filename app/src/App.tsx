@@ -4,6 +4,7 @@ import { useDataset } from "./dataset";
 import BenchmarkDetail from "./pages/BenchmarkDetail";
 import Benchmarks from "./pages/Benchmarks";
 import Compare from "./pages/Compare";
+import { SyncButton, UpdateButton } from "./components/AppActions";
 import DeviceCompare from "./pages/DeviceCompare";
 import DeviceDetail from "./pages/DeviceDetail";
 import Devices from "./pages/Devices";
@@ -84,6 +85,8 @@ function Sidebar() {
           Settings
         </NavLink>
       </nav>
+      <UpdateButton />
+      <SyncButton />
       <div className="sidebar-foot">
         <div>{data?.project_name ?? "…"}</div>
         <div className="ws" title={data?.workspace}>
