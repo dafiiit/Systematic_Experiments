@@ -40,6 +40,9 @@ class Diverged(RuntimeError):
     """Raised (with ``stop_on_nan=True``) when a logged value becomes NaN/inf."""
 
 
+from .earlystop import EarlyStopped, EarlyStopper  # noqa: E402
+
+
 # ----------------------------------------------------------------------- output tee
 
 
@@ -76,7 +79,8 @@ class _Tee(io.TextIOBase):
 
 
 class Run:
-    def __init__(self, store: Store, manifest: dict, *, stop_on_nan: bool = False, capture_output: bool = True):
+    def __init__(self, store: Store, manifest: dict, *, stop_on_nan: bool = False, capture_output: bool = True,
+                 early_stop: dict | None = None):
         self.store = store
         self.m = manifest
         self.id: str = manifest["id"]
@@ -90,6 +94,7 @@ class Run:
         self._auto_step = 0
         self._finished = False
         self._lock = threading.RLock()
+        self._stopper = EarlyStopper(early_stop, manifest.get("monitor")) if early_stop else None
         self._out_file = None
         self._orig_streams = None
         if capture_output and not os.environ.get("SX_OUTPUT_CAPTURED"):
@@ -158,6 +163,7 @@ class Run:
                         e["min"], e["min_step"] = f, step
                     if not math.isfinite(e["max"]) or f > e["max"]:
                         e["max"], e["max_step"] = f, step
+            trig = self._observe_early_stop(step, clean)
             self._update_best()
             if nan_keys and self.m["outcome"].get("nan_step") is None:
                 self.m["outcome"]["nan_step"] = step
@@ -165,6 +171,69 @@ class Run:
             self._flush(now)
         if nan_keys and self._stop_on_nan:
             raise Diverged(f"non-finite value for {nan_keys} at step {step}")
+        if trig and self._stopper.cfg["action"] == "raise":
+            raise EarlyStopped(f"early stop at step {trig['step']}: {trig['reason']}")
+
+    def _observe_early_stop(self, step: int, clean: dict) -> dict | None:
+        st = self._stopper
+        if st is None:
+            return None
+        trig = st.observe(step, clean)
+        if st.metric and not self.m.get("monitor"):
+            # no monitor given: watch the val loss, so checkpoints carry it and retention keeps the best one
+            self.m["monitor"] = {"metric": st.metric, "mode": st.mode, "auto": True}
+        if trig:
+            self.m["outcome"]["early_stop"] = st.state()
+            self._flush(force=True)
+        return trig
+
+    # ------------------------------------------------------------ early stop
+    def should_stop(self) -> bool:
+        """True once early stopping decided that more training will not help (see ``sx.earlystop``)."""
+        return bool(self._stopper and self._stopper.should_stop)
+
+    @property
+    def early_stop(self) -> dict | None:
+        """The early-stopping state: watched metric, best step, and the trigger once it fired."""
+        return self._stopper.state() if self._stopper else None
+
+    def restore_best(self, model: Any = None, optimizer: Any = None, scheduler: Any = None, *, map_location: Any = None,
+                     strict: bool = True, **objects: Any) -> int | None:
+        """Load the best kept checkpoint of this run into the given objects; returns its step.
+
+        "Best" is the best evaluation of the early-stopping metric (else the monitor).
+        Checkpoint every evaluation so that exact step exists; retention keeps it.
+        Returns None (and leaves the objects alone) when no checkpoint was kept.
+        """
+        from .retention import _best_step
+
+        self._flush(force=True)
+        kept = [c for c in self.m.get("checkpoints", []) if c.get("kept", True) and (self.dir / c["path"]).exists()]
+        if not kept:
+            print(f"[sx] restore_best: {self.id} has no checkpoints; keeping the current weights", file=sys.stderr)
+            return None
+        want = (self._stopper.best_step if self._stopper else None)
+        if want is None:
+            want = ((self.m.get("outcome") or {}).get("best") or {}).get("step")
+        c = next((c for c in kept if c["step"] == want), None)
+        if c is None:
+            b = _best_step(kept, (self.m.get("monitor") or {}).get("mode", "max"))
+            c = next((c for c in kept if c["step"] == b), None) or max(kept, key=lambda c: c["step"])
+            if want is not None:
+                print(f"[sx] restore_best: no checkpoint at the best step {want}; loaded step {c['step']} instead "
+                      "(checkpoint every evaluation to keep the best one)", file=sys.stderr)
+        state = load_checkpoint(self.dir / c["path"], map_location=map_location)
+        objs = {k: v for k, v in (("model", model), ("optimizer", optimizer), ("scheduler", scheduler)) if v is not None}
+        objs.update(objects)
+        for k, obj in objs.items():
+            if k in state["objects"] and hasattr(obj, "load_state_dict"):
+                if k == "model":
+                    obj.load_state_dict(state["objects"][k], strict=strict)
+                else:
+                    obj.load_state_dict(state["objects"][k])
+        self.m["outcome"]["restored_best"] = c["step"]
+        self._flush(force=True)
+        return c["step"]
 
     def _update_best(self) -> None:
         mon = self.m.get("monitor") or {}
@@ -313,6 +382,14 @@ class Run:
             self.m["duration_s"] = round(self.m["ended"] - self.m["created"], 3)
             if error:
                 self.m["outcome"]["error"] = error
+            if self._stopper is not None:
+                es = self._stopper.state()
+                trig = es.get("trigger")
+                if trig:
+                    e = self.m["summary"].get(trig["metric"]) or {}
+                    es["evals_after"] = max(0, int(e.get("n", 0)) - trig["eval"])
+                    es["stopped"] = es["evals_after"] == 0
+                self.m["outcome"]["early_stop"] = es
             self._flush(force=True)
             if self._orig_streams:
                 sys.stdout, sys.stderr = self._orig_streams
@@ -361,6 +438,8 @@ def classify_exception(e: BaseException) -> str:
         return "finished" if e.code in (0, None) else "failed"
     if isinstance(e, Diverged):
         return "diverged"
+    if isinstance(e, EarlyStopped):
+        return "finished"
     name = type(e).__name__.lower()
     msg = str(e).lower()
     if "outofmemory" in name or "out of memory" in msg or isinstance(e, MemoryError):
@@ -396,6 +475,11 @@ def _install_hooks() -> None:
 
     def excepthook(et, ev, tb):  # type: ignore[no-untyped-def]
         run = _current
+        if isinstance(ev, EarlyStopped):
+            if run is not None and not run._finished:
+                run.finish()
+            print(f"[sx] {ev}", file=sys.stderr)
+            return
         if run is not None and not run._finished:
             run.finish(status=classify_exception(ev), error=_error_info(ev))
         prev_hook(et, ev, tb)
@@ -464,6 +548,7 @@ def init(
     keep_every: int | None = None,
     keep_best: bool = True,
     stop_on_nan: bool = False,
+    early_stop: bool | str | dict | None = True,
     capture_output: bool = True,
     dir: str | Path | None = None,
     kind: str | None = None,
@@ -471,7 +556,10 @@ def init(
     """Start recording a run. This is the one line you add to a training script.
 
     Everything else (git state, environment, hardware, seeds) is captured
-    automatically. Settings injected by ``sx run``/``sx sweep``/``sx resume`` via
+    automatically. ``early_stop`` (on by default, see ``sx.earlystop``) makes
+    ``sx.should_stop()`` turn True once val loss rises (overfitting) or the watched
+    metric plateaus; ``False`` turns it off, a dict tunes it (patience, min_delta, …).
+    Settings injected by ``sx run``/``sx sweep``/``sx resume`` via
     environment variables take precedence over the arguments here.
     """
     global _current
@@ -594,9 +682,13 @@ def init(
         m["group_key"] = group_key(cfg, benchmark, [d.get("hash") for d in m["data"].values()], set(m["group_ignore"]))
         if notes:
             (run_dir / "notes.md").write_text(notes.rstrip() + "\n", encoding="utf-8")
+        from .earlystop import resolve as _resolve_es
+
+        es_cfg = _resolve_es(early_stop)
+        m["early_stop"] = es_cfg
         store.save_manifest(m)
         _register_once(store)
-        run = Run(store, m, stop_on_nan=stop_on_nan, capture_output=capture_output)
+        run = Run(store, m, stop_on_nan=stop_on_nan, capture_output=capture_output, early_stop=es_cfg)
         _current = run
         _install_hooks()
         return run
@@ -642,6 +734,17 @@ def checkpoint(step: int, model: Any = None, optimizer: Any = None, scheduler: A
 
 def restore(model: Any = None, optimizer: Any = None, scheduler: Any = None, **kw: Any) -> int:
     return _require().restore(model, optimizer, scheduler, **kw)
+
+
+def should_stop() -> bool:
+    """True once early stopping fired for the active run: ``if sx.should_stop(): break``."""
+    run = current()
+    return bool(run and run.should_stop())
+
+
+def restore_best(model: Any = None, optimizer: Any = None, scheduler: Any = None, **kw: Any) -> int | None:
+    """Load the active run's best checkpoint (see ``Run.restore_best``); returns its step or None."""
+    return _require().restore_best(model, optimizer, scheduler, **kw)
 
 
 def finish(status: str | None = None) -> None:

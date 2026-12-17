@@ -108,9 +108,13 @@ def main() -> None:
             val_loss = loss_fn(logits, yv).item()
             val_acc = (logits.argmax(1) == yv).float().mean().item()
         sx.log({"train/loss": train_loss, "val/loss": val_loss, "val/acc": val_acc, "lr": sched.get_last_lr()[0]}, step=epoch)  # sx
-        if (epoch + 1) % 10 == 0 or epoch == cfg.epochs - 1:
-            sx.checkpoint(epoch, model, opt, sched)                                 # sx
+        sx.checkpoint(epoch, model, opt, sched)                                     # sx: retention keeps last 2 + best
         print(f"epoch {epoch:3d}  train_loss {train_loss:.4f}  val_loss {val_loss:.4f}  val_acc {val_acc:.4f}")
+        if sx.should_stop():                                                        # sx: early stopping (overfit / plateau)
+            break
+    best_epoch = sx.restore_best(model)                                             # sx: weights of the best epoch
+    if best_epoch is None:
+        best_epoch = cfg.epochs - 1
 
     if args.eval:
         def quality(predict):
@@ -119,7 +123,7 @@ def main() -> None:
 
         example = torch.from_numpy(d["x_val"][:64])
         for runtime, accel in (("torch", "cpu"), ("torch", str(dev)), ("onnxruntime", "cpu")):
-            rec = sx.evaluate(model, example, quality=quality, runtime=runtime, device=accel, step=cfg.epochs - 1,
+            rec = sx.evaluate(model, example, quality=quality, runtime=runtime, device=accel, step=best_epoch,
                               batch_sizes=(1, 64), profile=(runtime == "torch"))
             print(f"eval {rec['id']} [{runtime}/{accel}] acc={rec['quality']['acc']:.4f} p50={rec['speed']['latency_ms_p50']:.3f} ms")
             if runtime == "torch" and accel == str(dev) == "cpu":

@@ -8,6 +8,9 @@ Minimal use — one line to start recording, one line per metric::
         ...
         sx.log({"train/loss": loss, "val/acc": acc}, step=step)
         sx.checkpoint(step, model, optimizer)
+        if sx.should_stop():        # early stopping: val loss rising or plateau
+            break
+    sx.restore_best(model)
 
 Everything else (git commit + diff, environment, hardware, seeds, config, data
 fingerprints, exit status) is recorded automatically.
@@ -15,7 +18,8 @@ fingerprints, exit status) is recorded automatically.
 
 from .compat import SummaryWriter
 from .config import Config
-from .run import Diverged, Run, checkpoint, current, device, finish, init, load_checkpoint, log, note, restore
+from .earlystop import EarlyStopped
+from .run import Diverged, Run, restore_best, should_stop, checkpoint, current, device, finish, init, load_checkpoint, log, note, restore
 from .seeding import generator, seed_everything, worker_init_fn
 from .store import Store, get_store
 from .sweep import Sweep
@@ -43,6 +47,7 @@ def export(*args, **kwargs):  # noqa: D103
 
 __all__ = [
     "init", "log", "checkpoint", "restore", "finish", "device", "note", "current", "load_checkpoint",
+    "should_stop", "restore_best", "EarlyStopped",
     "Run", "Config", "Diverged", "Sweep", "SummaryWriter", "Store", "get_store",
     "seed_everything", "worker_init_fn", "generator", "evaluate", "profile", "export",
 ]
