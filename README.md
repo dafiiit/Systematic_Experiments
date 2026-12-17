@@ -76,7 +76,10 @@ The same quality function runs on every runtime (`torch` on cpu/mps/cuda, `onnxr
   npm run tauri build    # → app/src-tauri/target/release/bundle/macos/Systematic Experiments.app
   ```
 
-  The app uses the Python interpreter recorded in `~/.sx/config.json` by `sx init` (override with `SX_PYTHON`) and opens the most recent workspace. Switch projects in Settings.
+- **Linux:** `sx app` serves the web UI locally and opens it in a Chrome/Chromium app window (or the default
+  browser). `sx app --install` adds *Systematic Experiments* to the app launcher (GNOME "Show Apps", KDE, …).
+
+  The macOS app uses the Python interpreter recorded in `~/.sx/config.json` by `sx init` (override with `SX_PYTHON`) and opens the most recent workspace. Switch projects in Settings.
 
 ## Using several machines
 

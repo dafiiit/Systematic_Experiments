@@ -514,15 +514,90 @@ def cmd_note(a: argparse.Namespace) -> None:
 
 
 def cmd_app(a: argparse.Namespace) -> None:
+    if a.install:
+        print(f"added {_install_launcher(a.port)} (find it under Apps as Systematic Experiments)")
+        return
     candidates = [Path("/Applications/Systematic Experiments.app"), Path.home() / "Applications/Systematic Experiments.app"]
     repo = Path(__file__).resolve().parents[2]
     candidates.append(repo / "app/src-tauri/target/release/bundle/macos/Systematic Experiments.app")
-    for c in candidates:
-        if c.exists():
-            register_workspace(_store().root)
-            subprocess.run(["open", str(c)])
-            return
-    raise SystemExit("desktop app not found; build it with `cd app && npm run tauri build`")
+    if sys.platform == "darwin":
+        for c in candidates:
+            if c.exists():
+                register_workspace(_store().root)
+                subprocess.run(["open", str(c)])
+                return
+        raise SystemExit("desktop app not found; build it with `cd app && npm run tauri build`")
+    _web_app(a.port)
+
+
+def _app_store() -> Store:
+    """The workspace under the current folder, else the most recently used one (a launcher starts in ~)."""
+    here = Path.cwd().resolve()
+    if os.environ.get("SX_DIR") or any((p / ".sx").is_dir() and p != Path.home() for p in (here, *here.parents)):
+        return _store()
+    from .store import global_config
+
+    for w in global_config().get("workspaces", []):
+        if Path(w).is_dir():
+            return Store(Path(w))
+    return _store()
+
+
+def _web_app(port: int) -> None:
+    """Linux/Windows: the web UI in a browser app window (no Tauri build there)."""
+    import shutil
+    import socket
+    import threading
+
+    url = f"http://127.0.0.1:{port}"
+
+    def open_window() -> None:
+        for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"):
+            exe = shutil.which(b)
+            if exe:
+                subprocess.Popen([exe, f"--app={url}", "--class=sx-app"], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                return
+        import webbrowser
+
+        webbrowser.open(url)
+
+    with socket.socket() as sock:
+        running = sock.connect_ex(("127.0.0.1", port)) == 0
+    if running:  # a server from an earlier launch: just open another window
+        open_window()
+        return
+    from .server import serve_http
+
+    store = _app_store()
+    register_workspace(store.root)
+    threading.Timer(0.5, open_window).start()
+    serve_http(store, port=port)
+
+
+def _install_launcher(port: int) -> Path:
+    """Add a desktop entry (freedesktop: GNOME, KDE, …) so the app shows up in the app launcher."""
+    import shutil
+
+    data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")).expanduser()
+    icon = "applications-science"
+    src = Path(__file__).resolve().parents[2] / "app/src-tauri/icons/128x128@2x.png"
+    if src.exists():
+        dst = data / "icons/hicolor/256x256/apps/systematic-experiments.png"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        icon = str(dst)
+    entry = data / "applications/systematic-experiments.desktop"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_text(
+        "[Desktop Entry]\nType=Application\nName=Systematic Experiments\nGenericName=ML experiment tracker\n"
+        "Comment=Reproducible, shareable ML experiments (sx)\n"
+        f'Exec="{sys.executable}" -m sx app --port {port}\nIcon={icon}\nTerminal=false\n'
+        "Categories=Development;Science;\nKeywords=sx;experiments;ml;\nStartupWMClass=sx-app\n")
+    entry.chmod(0o755)
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", str(entry.parent)], capture_output=True)
+    return entry
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -715,7 +790,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--host", default="127.0.0.1")
     s.set_defaults(fn=cmd_serve)
 
-    s = sub.add_parser("app", help="open the desktop app")
+    s = sub.add_parser("app", help="open the desktop app (Linux: the web UI in an app window)")
+    s.add_argument("--port", type=int, default=8765, help="Linux: port of the local web UI")
+    s.add_argument("--install", action="store_true", help="Linux: add Systematic Experiments to the app launcher")
     s.set_defaults(fn=cmd_app)
 
     a = p.parse_args(argv)
