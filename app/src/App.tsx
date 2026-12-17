@@ -4,6 +4,7 @@ import { useDataset } from "./dataset";
 import BenchmarkDetail from "./pages/BenchmarkDetail";
 import Benchmarks from "./pages/Benchmarks";
 import Compare from "./pages/Compare";
+import DeviceCompare from "./pages/DeviceCompare";
 import DeviceDetail from "./pages/DeviceDetail";
 import Devices from "./pages/Devices";
 import Lineage from "./pages/Lineage";
@@ -110,6 +111,7 @@ export default function App() {
             <Route path="/benchmarks" element={<Benchmarks />} />
             <Route path="/benchmarks/:id" element={<BenchmarkDetail />} />
             <Route path="/devices" element={<Devices />} />
+            <Route path="/devices/compare" element={<DeviceCompare />} />
             <Route path="/devices/:id" element={<DeviceDetail />} />
             <Route path="/lineage" element={<Lineage />} />
             <Route path="/settings" element={<Settings />} />

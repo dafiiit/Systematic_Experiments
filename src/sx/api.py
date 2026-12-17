@@ -815,6 +815,84 @@ def devices(api: Api, q: dict, body: Any) -> dict:
     return {"devices": out}
 
 
+# Config keys that never change what a run computes (logging toggles) or that are expected to differ between repeats.
+_DEVICE_MATCH_IGNORE = {"seed", "watch", "layers", "device", "accelerator"}
+
+
+def _same_setup(a: dict, b: dict) -> bool:
+    """True when two flattened configs agree on every key both have (keys added later with a default are tolerated)."""
+    return all(json.dumps(a[k], default=str) == json.dumps(b[k], default=str) for k in a.keys() & b.keys() if k not in _DEVICE_MATCH_IGNORE)
+
+
+def _median(xs: list[float]) -> float | None:
+    xs = sorted(x for x in xs if isinstance(x, (int, float)) and math.isfinite(x))
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
+@route("GET", "/api/devices/compare")
+def devices_compare(api: Api, q: dict, body: Any) -> dict:
+    """Side by side: the devices' specs and peaks, plus groups of finished runs that trained the same setup on more than one of them."""
+    ids = [i for i in q.get("ids", "").split(",") if i]
+    ds = q.get("dataset")
+    by_id = {d["id"]: d for d in devices(api, {}, None)["devices"]}
+    devs = [by_id[i] for i in ids if i in by_id]
+    if len(devs) < 2:
+        return {"devices": devs, "groups": [], "matched_runs": 0}
+    sel = [d["id"] for d in devs]
+    where = f"status='finished' AND device IN ({','.join('?' * len(sel))})" + (" AND benchmark=?" if ds else "")
+    runs = api.store.query_runs(where, tuple(sel) + ((ds,) if ds else ()))
+    flat = {r["id"]: flatten(r.get("config") or {}) for r in runs}
+    per_dev: dict[str, list[dict]] = {i: [] for i in sel}
+    for r in runs:
+        per_dev[r["device"]].append(r)
+    # anchor on the device with the fewest runs: every one of its runs that has a match elsewhere opens a group
+    anchor = min((i for i in sel if per_dev[i]), key=lambda i: len(per_dev[i]), default=None)
+    groups, seen = [], set()
+    for a in per_dev.get(anchor, []) if anchor else []:
+        members = [r for r in runs if r["id"] == a["id"] or _same_setup(flat[a["id"]], flat[r["id"]])]
+        if len({r["device"] for r in members}) < 2:
+            continue
+        key = frozenset(r["id"] for r in members)
+        if key in seen:
+            continue
+        seen.add(key)
+        groups.append(members)
+    limit = int(q.get("limit", 40))
+    out_groups = []
+    for members in groups[:limit]:
+        members = sorted(members, key=lambda r: (sel.index(r["device"]), r["created"] or 0))
+        cfgs = [flat[r["id"]] for r in members]
+        shared = set.intersection(*(set(c) for c in cfgs))
+        partial = sorted(set.union(*(set(c) for c in cfgs)) - shared)
+        seeds = sorted({r.get("seed") for r in members if r.get("seed") is not None})
+        rows, series = [], {}
+        for r in members:
+            data = api.metrics(r["id"])
+            ep = [p[1] for p in data.get("time/epoch_s", [])]
+            summ = r.get("summary") or {}
+            total = (summ.get("time/total_s") or {}).get("last")
+            if total is None and r.get("ended") and r.get("created"):
+                total = r["ended"] - r["created"]
+            rows.append({"id": r["id"], "name": r.get("name"), "device": r["device"], "accelerator": r.get("accelerator"), "seed": r.get("seed"),
+                         "created": r.get("created"), "epochs": len(ep), "epoch_s_median": _median(ep), "epoch_s_first": ep[0] if ep else None,
+                         "total_s": total, "best": r.get("best"), "best_metric": r.get("best_metric"),
+                         "last": {k: v.get("last") for k, v in summ.items() if isinstance(v, dict)}})
+            for k, pts in data.items():
+                series.setdefault(k, {})[r["id"]] = lttb(pts, 400)
+        # only curves (more than one point somewhere); single final values are in the table
+        series = {k: v for k, v in series.items() if any(len(p) > 1 for p in v.values())}
+        c0 = cfgs[0]
+        label = c0.get("variant") or members[0].get("name") or ", ".join(f"{k}={c0[k]}" for k in sorted(shared)[:3])
+        out_groups.append({"label": str(label), "runs": rows, "series": series, "seeds": seeds,
+                           "shared_keys": len(shared), "partial_keys": partial,
+                           "config": {k: c0[k] for k in sorted(shared) if k not in _DEVICE_MATCH_IGNORE}})
+    out_groups.sort(key=lambda g: -max(r["created"] or 0 for r in g["runs"]))
+    return {"devices": devs, "groups": out_groups, "matched_runs": sum(len(g) for g in groups), "total_groups": len(groups)}
+
+
 @route("GET", "/api/devices/{did}")
 def device_detail(api: Api, q: dict, body: Any, did: str) -> dict:
     d = read_json(api.store.root / "devices" / f"{did}.json")
