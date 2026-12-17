@@ -25,9 +25,32 @@ for step in range(start, steps):
     ...
     sx.log({"train/loss": loss, "val/acc": acc}, step=step)
     sx.checkpoint(step, model, optimizer)             # retention keeps last/best/pinned
+    if sx.should_stop():                              # early stopping (below)
+        break
+sx.restore_best(model)                                # weights of the best evaluation
 ```
 
 Uncaught exceptions mark the run `failed`, `oom` or `diverged` (`sx.Diverged`, or `stop_on_nan=True`). Ctrl-C/SIGTERM marks it `killed`. Using TensorBoard already? Replace `from torch.utils.tensorboard import SummaryWriter` with `from sx import SummaryWriter`.
+
+## Early stopping
+
+On by default. While you log, sx watches the val loss (or the run's monitor metric) and decides that more epochs
+won't help, with the same two rules the run's findings use afterwards:
+
+- **overfit:** val loss stays more than 15 % above its minimum for 3 evaluations while the train loss fell another 10 %;
+- **plateau:** no improvement of more than 0.5 % for 10 evaluations, or for 25 % of the evaluations so far if that is more.
+
+It only *flags*: `sx.should_stop()` turns True and the loop breaks. `sx.restore_best(model)` then loads the checkpoint of
+the best evaluation, so checkpoint every evaluation (retention keeps only the last 2 + best). A script that never asks
+still gets a finding *Could have stopped early* with how much of the run was wasted.
+
+```python
+sx.init(..., early_stop={"patience": 20, "min_delta": 0.001})   # tune (see sx.earlystop.DEFAULTS)
+sx.init(..., early_stop=False)                                  # off
+sx.init(..., early_stop={"action": "raise"})                    # no script change: sx.log raises sx.EarlyStopped
+```
+
+`SX_EARLY_STOP=0 sx run -- python train.py` trains the full length (also `1`, `raise` or a JSON dict of settings).
 
 ## Command line
 

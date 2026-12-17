@@ -585,6 +585,46 @@ def detect_peers(rd: RunData) -> list[dict]:
         [{"knob": "config", "op": "set", "param": k, "from": d["this"], "to": d["best"]} for k, d in list(diff.items())[:8]])]
 
 
+@register("early_stop")
+def detect_early_stop(rd: RunData) -> list[dict]:
+    """What early stopping (``sx.earlystop``) decided: stopped, or could have stopped."""
+    es = (rd.m.get("outcome") or {}).get("early_stop") or {}
+    trig = es.get("trigger")
+    if not trig:
+        return []
+    ev = {"rule": trig.get("rule"), "metric": trig.get("metric"), "stop_step": trig.get("step"),
+          "best_step": trig.get("best_step"), "best_value": trig.get("best_value"), "evals": trig.get("eval")}
+    restored = (rd.m.get("outcome") or {}).get("restored_best")
+    if es.get("stopped", True):
+        tail = f"; weights restored from step {restored}" if restored is not None else ""
+        return [finding(
+            "early_stop", "info", "Stopped early",
+            f"training stopped at step {trig.get('step')} ({trig.get('rule')}): {trig.get('reason')}. "
+            f"Best {trig.get('metric')} {trig.get('best_value'):.4g} at step {trig.get('best_step')}{tail}.",
+            {**ev, "restored_step": restored})]
+    after = es.get("evals_after") or 0
+    total = (trig.get("eval") or 0) + after
+    best = (rd.m.get("outcome") or {}).get("best") or {}
+    later = (best.get("metric") == trig.get("metric") and best.get("step") is not None
+             and trig.get("step") is not None and best["step"] > trig["step"]
+             and isinstance(trig.get("best_value"), (int, float)) and isinstance(best.get("value"), (int, float))
+             and abs(best["value"] - trig["best_value"]) > (trig.get("settings") or {}).get("min_delta", 0.005) * abs(trig["best_value"]))
+    if later:  # it would have stopped too soon
+        return [finding(
+            "early_stop", "info", "Early stopping too eager",
+            f"early stopping fired at step {trig.get('step')} ({trig.get('rule')}), but the run went on and reached "
+            f"{best.get('value'):.4g} at step {best.get('step')} (vs {trig.get('best_value'):.4g} at step {trig.get('best_step')}).",
+            {**ev, "evals_after": after, "later_best_step": best.get("step"), "later_best_value": best.get("value")},
+            "raise early_stop patience or lower min_delta for this setup")]
+    return [finding(
+        "early_stop", "warn", "Could have stopped early",
+        f"early stopping fired at step {trig.get('step')} ({trig.get('rule')}): {trig.get('reason')}. "
+        f"The script kept going for {after} more evaluations ({100 * after / max(1, total):.0f} % of the run) "
+        f"without beating step {trig.get('best_step')}.",
+        {**ev, "evals_after": after},
+        "end the epoch loop with `if sx.should_stop(): break`, then `sx.restore_best(model)`")]
+
+
 # ------------------------------------------------------------------ running
 
 
