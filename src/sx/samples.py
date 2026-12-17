@@ -13,7 +13,9 @@ targets) and ``samples/<split>.json`` (what the arrays mean). Because every run 
 a dataset refers to the same sample indices, runs can be compared sample by sample.
 
 Kinds: ``keypoints`` (preds/targets of shape (n, K, 2), drawn on the image),
-``class`` (integer labels), ``regression`` (anything else), ``image`` (inputs only).
+``segmentation`` (integer label masks of shape (n, H, W), negative = void/ignored, drawn over
+the image; ``names`` are the class names), ``class`` (integer labels), ``regression``
+(anything else), ``image`` (inputs only).
 """
 
 from __future__ import annotations
@@ -27,6 +29,8 @@ from typing import Any
 import numpy as np
 
 from .store import Store
+
+VOID = 255  # segmentation masks: label of ignored pixels
 
 
 def _np(a: Any) -> np.ndarray | None:
@@ -96,6 +100,12 @@ def save(store: Store, run_id: str, loss: Any, *, inputs: Any = None, preds: Any
                 raise ValueError(f"{k} has {len(a)} samples, loss has {n}")
             if kind == "keypoints":
                 a = a.reshape(n, -1, 2)
+            if kind == "segmentation":  # label masks: uint8 with VOID for ignored pixels (compresses well)
+                if a.ndim == 4:  # logits / probabilities (n, C, H, W) → labels
+                    a = a.argmax(1)
+                a = np.where(a < 0, VOID, a).astype(np.uint8)
+                arrays[k] = a
+                continue
             arrays[k] = a.astype(np.float32) if np.issubdtype(a.dtype, np.floating) else a
     if ids is not None:
         arrays["ids"] = np.asarray([str(i) for i in ids])
@@ -207,6 +217,9 @@ def view(store: Store, run_id: str, split: str = "val", order: str = "worst", n:
         for k in ("preds", "targets"):
             if k in a:
                 v = a[k][i]
+                if meta["kind"] == "segmentation":
+                    it[k] = {"shape": list(v.shape), "mask": base64.b64encode(np.ascontiguousarray(v, dtype=np.uint8).tobytes()).decode()}
+                    continue
                 if meta["kind"] == "keypoints" and ds is not None:
                     it[k] = _pixels(v, meta, ds[i].shape)
                 else:
@@ -218,7 +231,24 @@ def view(store: Store, run_id: str, split: str = "val", order: str = "worst", n:
             if ds is not None and meta.get("coords") == "norm":
                 e = e * ds[i].shape[1] / 2
             it["kp_err"] = [None if not np.isfinite(x) else round(float(x), 3) for x in e]
+        if other is not None and "preds" in other and meta["kind"] == "segmentation":
+            v = other["preds"][i]
+            it["vs_preds"] = {"shape": list(v.shape), "mask": base64.b64encode(np.ascontiguousarray(v, dtype=np.uint8).tobytes()).decode()}
+        if meta["kind"] == "segmentation" and "preds" in a and "targets" in a:
+            t, p = a["targets"][i], a["preds"][i]
+            valid = t != VOID
+            it["acc"] = float((p[valid] == t[valid]).mean()) if valid.any() else None
         items.append(it)
+    class_err = None
+    if meta["kind"] == "segmentation" and "preds" in a and "targets" in a:
+        # per class: share of its pixels predicted as something else (1 - recall), over the whole split
+        t, p = a["targets"].reshape(-1), a["preds"].reshape(-1)
+        valid = t != VOID
+        t, p = t[valid].astype(np.int64), p[valid].astype(np.int64)
+        k = int(max(t.max(initial=0), p.max(initial=0))) + 1
+        tot = np.bincount(t, minlength=k)
+        hit = np.bincount(t[p == t], minlength=k)
+        class_err = [None if tot[c] == 0 else float(1 - hit[c] / tot[c]) for c in range(k)]
     kp_mean = None
     if meta["kind"] == "keypoints" and "preds" in a and "targets" in a:
         e = np.sqrt(((a["preds"].astype(np.float64) - a["targets"]) ** 2).sum(-1))
@@ -226,4 +256,5 @@ def view(store: Store, run_id: str, split: str = "val", order: str = "worst", n:
             e = e * ds.shape[2] / 2
         kp_mean = [None if not np.isfinite(x) else float(x) for x in np.nanmean(e, 0)]
     return {"splits": splits(store, run_id), "split": split, "meta": meta, "stats": stats, "order": order, "vs": vs if other is not None else None,
-            "hist": {"edges": edges.tolist(), "counts": counts.tolist(), "log": bool(hi > lo * 10)}, "items": items, "kp_mean": kp_mean}
+            "hist": {"edges": edges.tolist(), "counts": counts.tolist(), "log": bool(hi > lo * 10)}, "items": items, "kp_mean": kp_mean,
+            "class_err": class_err}

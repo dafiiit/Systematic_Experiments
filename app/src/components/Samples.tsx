@@ -9,8 +9,45 @@ const C_TRUE = "#3fb950";
 const C_PRED = "#f85149";
 const C_VS = "#58a6ff";
 
-/** One sample: the input image with true (green) and predicted (red) keypoints; blue = the comparison run. */
-function SampleImage({ it, scale, showVs }: { it: any; scale: number; showVs: boolean }) {
+// segmentation classes: distinct colours (void = 255 is left transparent)
+const SEG_COLORS = ["#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c", "#fabebe",
+  "#008080", "#e6beff", "#9a6324", "#fffac8", "#800000", "#aaffc3", "#808000", "#ffd8b1", "#000075", "#808080", "#ff7f0e", "#17becf", "#b0c4de"];
+const segColor = (c: number) => SEG_COLORS[c % SEG_COLORS.length];
+const hexRgb = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+const SEG_RGB = SEG_COLORS.map(hexRgb);
+export type SegLayer = "pred" | "true" | "errors" | "vs" | "none";
+
+function decodeMask(m: any): Uint8Array | null {
+  if (!m?.mask) return null;
+  const raw = atob(m.mask);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+/** Colour a label mask (or the error map) over the image pixels in place. */
+function overlaySeg(img: ImageData, it: any, layer: SegLayer, alpha: number) {
+  if (layer === "none") return;
+  const P = decodeMask(it.preds), T = decodeMask(it.targets), V = decodeMask(it.vs_preds);
+  const n = img.width * img.height;
+  for (let p = 0; p < n; p++) {
+    let rgb: number[] | null = null;
+    if (layer === "errors") {
+      if (!P || !T || T[p] === 255) continue;
+      rgb = P[p] === T[p] ? [63, 185, 80] : [248, 81, 73];
+    } else {
+      const m = layer === "pred" ? P : layer === "true" ? T : V;
+      if (!m || m[p] === 255) continue;
+      rgb = SEG_RGB[m[p] % SEG_RGB.length];
+    }
+    const a = layer === "errors" && P && T && P[p] === T[p] ? alpha * 0.35 : alpha;
+    for (let c = 0; c < 3; c++) img.data[4 * p + c] = Math.round(img.data[4 * p + c] * (1 - a) + rgb[c] * a);
+  }
+}
+
+/** One sample: the input image with true (green) and predicted (red) keypoints; blue = the comparison run.
+ *  Segmentation: the chosen mask (prediction, truth, errors or the comparison run) coloured over the image. */
+function SampleImage({ it, scale, showVs, layer = "pred", alpha = 0.55 }: { it: any; scale: number; showVs: boolean; layer?: SegLayer; alpha?: number }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const cv = ref.current;
@@ -22,6 +59,7 @@ function SampleImage({ it, scale, showVs }: { it: any; scale: number; showVs: bo
       for (let c = 0; c < 3; c++) img.data[4 * p + c] = raw.charCodeAt(ch ? p * ch + (ch >= 3 ? c : 0) : p);
       img.data[4 * p + 3] = 255;
     }
+    if (it.preds?.mask || it.targets?.mask) overlaySeg(img, it, layer, alpha);
     const tmp = document.createElement("canvas");
     tmp.width = w;
     tmp.height = h;
@@ -62,7 +100,7 @@ function SampleImage({ it, scale, showVs }: { it: any; scale: number; showVs: bo
     V.forEach((p) => dot(p, C_VS, true));
     T.forEach((p) => dot(p, C_TRUE, false));
     P.forEach((p) => dot(p, C_PRED, true));
-  }, [it, scale, showVs]);
+  }, [it, scale, showVs, layer, alpha]);
   if (!it.pixels) return <div className="muted small">no input stored</div>;
   return <canvas ref={ref} style={{ display: "block", borderRadius: 4, imageRendering: "pixelated" }} />;
 }
@@ -98,12 +136,15 @@ export default function Samples({ runId }: { runId: string }) {
   const [vsInput, setVsInput] = useState("");
   const [vs, setVs] = useState("");
   const [open, setOpen] = useState<any>(null);
-  const [scale, setScale] = useState(2);
+  const [scaleSet, setScale] = useState<number | null>(null);
+  const [layer, setLayer] = useState<SegLayer>("pred");
+  const [alpha, setAlpha] = useState(0.55);
   const q = `split=${split}&order=${order}&n=${n}${vs ? `&vs=${encodeURIComponent(vs)}` : ""}`;
   const { data } = useApi<any>(`/api/runs/${runId}/samples?${q}`);
   if (!data) return <Loading />;
   if (!data.n && !data.stats) return <div className="muted">This run recorded no per-sample results. Call <span className="mono">sx.log_samples(loss, inputs=..., preds=..., targets=...)</span> after evaluating.</div>;
   const s = data.stats, meta = data.meta, names: string[] | null = meta.names;
+  const scale = scaleSet ?? ((data.items[0]?.shape?.[0] ?? 0) >= 128 ? 1 : 2); // large images (segmentation) start at 1×
   const kname = (k: number) => names?.[k] ?? `#${k}`;
   const orders: { id: Order; label: string }[] = [
     { id: "worst", label: "Worst" }, { id: "median", label: "Typical" }, { id: "best", label: "Best" }, { id: "random", label: "Random" },
@@ -147,6 +188,19 @@ export default function Samples({ runId }: { runId: string }) {
               })()}
             </div>
           )}
+          {data.class_err && (
+            <div style={{ minWidth: 240 }}>
+              <div className="muted small" style={{ marginBottom: 4 }}>Pixels of each class predicted wrong (whole split)</div>
+              {data.class_err.map((v: number | null, k: number) => v == null ? null : (
+                <div key={k} className="row small" style={{ gap: 6, alignItems: "center" }}>
+                  <i style={{ width: 9, height: 9, borderRadius: 2, background: segColor(k), display: "inline-block" }} />
+                  <span style={{ width: 90, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} className="mono">{kname(k)}</span>
+                  <div style={{ width: 90 * v, height: 7, background: C_PRED, opacity: 0.7, borderRadius: 2 }} />
+                  <span className="mono muted">{(100 * v).toFixed(0)} %</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -159,6 +213,16 @@ export default function Samples({ runId }: { runId: string }) {
         {data.vs && <span className="small">vs <RunLink id={data.vs} /> <span style={{ color: C_VS }}>✕ its predictions</span></span>}
         {vs && !data.vs && <span className="error small">{vs}: no per-sample results on the same samples</span>}
         <Seg options={[{ id: "1", label: "1×" }, { id: "2", label: "2×" }, { id: "3", label: "3×" }]} value={String(scale) as any} onChange={(v) => setScale(Number(v))} />
+        {meta.kind === "segmentation" && (
+          <>
+            <Seg options={[{ id: "pred", label: "Prediction" }, { id: "true", label: "Truth" }, { id: "errors", label: "Errors" },
+              ...(data.vs ? [{ id: "vs" as SegLayer, label: "vs run" }] : []), { id: "none", label: "Image" }]} value={layer} onChange={setLayer} />
+            <label className="row small muted" style={{ gap: 4 }}>opacity
+              <input type="range" min={0.1} max={1} step={0.05} value={alpha} onChange={(e) => setAlpha(Number(e.target.value))} style={{ width: 70 }} />
+            </label>
+            {layer === "errors" && <span className="small"><span style={{ color: C_TRUE }}>■ right</span> <span style={{ color: C_PRED }}>■ wrong</span></span>}
+          </>
+        )}
         {meta.kind === "keypoints" && (
           <span className="small"><span style={{ color: C_TRUE }}>● true</span> <span style={{ color: C_PRED }}>✕ predicted</span></span>
         )}
@@ -169,8 +233,8 @@ export default function Samples({ runId }: { runId: string }) {
           const worstK = it.kp_err ? it.kp_err.reduce((b: number, v: number | null, k: number) => (v != null && (it.kp_err[b] == null || v > it.kp_err[b]) ? k : b), 0) : null;
           return (
             <div key={it.i} className="panel" style={{ padding: 6, cursor: "pointer", width: "min-content" }} onClick={() => setOpen(it)}>
-              <SampleImage it={it} scale={scale} showVs={!!data.vs} />
-              <div className="small mono" style={{ marginTop: 4 }}>{fmtNum(it.loss, 3)}{it.vs_loss != null && <span className="muted"> vs {fmtNum(it.vs_loss, 3)}</span>}</div>
+              <SampleImage it={it} scale={scale} showVs={!!data.vs} layer={layer} alpha={alpha} />
+              <div className="small mono" style={{ marginTop: 4 }}>{fmtNum(it.loss, 3)}{it.acc != null && <span className="muted"> · acc {(100 * it.acc).toFixed(1)} %</span>}{it.vs_loss != null && <span className="muted"> vs {fmtNum(it.vs_loss, 3)}</span>}</div>
               <div className="small muted" style={{ whiteSpace: "nowrap" }}>#{it.id ?? it.i} · rank {it.rank}{worstK != null && it.kp_err[worstK] != null ? ` · ${kname(worstK)} ${it.kp_err[worstK].toFixed(1)}px` : ""}</div>
             </div>
           );
@@ -181,7 +245,18 @@ export default function Samples({ runId }: { runId: string }) {
       {open && (
         <div onClick={() => setOpen(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div className="panel" onClick={(e) => e.stopPropagation()} style={{ display: "flex", gap: 18, maxWidth: "90vw", maxHeight: "90vh", overflow: "auto" }}>
-            <SampleImage it={open} scale={5} showVs={!!data.vs} />
+            {meta.kind === "segmentation" ? (
+              <div className="row" style={{ gap: 8, alignItems: "flex-start" }}>
+                {(["none", "true", "pred", "errors"] as SegLayer[]).map((l) => (
+                  <div key={l}>
+                    <div className="muted small">{{ none: "image", true: "truth", pred: "prediction", errors: "errors" }[l as string]}</div>
+                    <SampleImage it={open} scale={Math.max(1, Math.floor(260 / (open.shape?.[1] ?? 64)))} showVs={false} layer={l} alpha={l === "none" ? 0 : 0.7} />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <SampleImage it={open} scale={5} showVs={!!data.vs} />
+            )}
             <div>
               <h3 style={{ marginTop: 0 }}>Sample #{open.id ?? open.i}</h3>
               <div className="small">{meta.loss_name} <span className="mono">{fmtNum(open.loss, 4)}</span> · rank {open.rank} of {s.n}
@@ -201,7 +276,13 @@ export default function Samples({ runId }: { runId: string }) {
                   </tbody>
                 </table>
               )}
-              {!open.kp_err && open.preds != null && <pre className="small">{JSON.stringify({ target: open.targets, pred: open.preds }, null, 1)}</pre>}
+              {meta.kind === "segmentation" && open.acc != null && <div className="small">pixel accuracy <span className="mono">{(100 * open.acc).toFixed(1)} %</span></div>}
+              {meta.kind === "segmentation" && (
+                <div className="small" style={{ marginTop: 8, display: "grid", gridTemplateColumns: "repeat(2, auto)", gap: "2px 12px" }}>
+                  {(names ?? []).map((nm, k) => <span key={k}><i style={{ display: "inline-block", width: 9, height: 9, background: segColor(k), marginRight: 4, borderRadius: 2 }} />{nm}</span>)}
+                </div>
+              )}
+              {!open.kp_err && open.preds != null && meta.kind !== "segmentation" && <pre className="small">{JSON.stringify({ target: open.targets, pred: open.preds }, null, 1)}</pre>}
               <button style={{ marginTop: 12 }} onClick={() => setOpen(null)}>Close</button>
             </div>
           </div>
