@@ -57,6 +57,10 @@ def test_two_machines(tmp_path, monkeypatch):
     pb = proposals.add(b, "ds", {"title": "from pc", "changes": {}})
     assert pa["id"] != pb["id"]
 
+    for s, who in ((a, "mac"), (b, "pc")):  # both machines add a note to the same run
+        with open(s.run_dir(old) / "notes.md", "a") as f:
+            f.write(f"note from {who}\n")
+
     sync.sync(a)  # mac pushes first (incl. its knowledge note)
     r = sync.sync(b)  # pc merges
     assert ra in r["received"]
@@ -68,6 +72,8 @@ def test_two_machines(tmp_path, monkeypatch):
         notes = knowledge.load(s, "ds")
         assert [e["title"] for e in notes] == ["shared note", "pc note"]
         assert notes[0]["body"] == "edited on mac"
+        run_notes = (s.run_dir(old) / "notes.md").read_text()
+        assert "note from mac" in run_notes and "note from pc" in run_notes
     assert not (b.root / "sx.db").read_bytes() == b""  # db stays local
     tracked = subprocess.run(["git", "-C", str(a.root), "ls-files"], capture_output=True, text=True).stdout
     assert "sx.db" not in tracked and "local.json" not in tracked

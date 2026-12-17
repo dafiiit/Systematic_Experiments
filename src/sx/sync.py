@@ -12,7 +12,9 @@ Safety on two machines:
   create the same run, sweep, note or proposal id;
 - JSON files merge with a three-way, id-aware JSON merge (``sx merge-json``), so both
   machines can edit knowledge notes, proposals and manifests (pins, tags, notes);
-- per-run logs (metrics.jsonl, …) are only ever written by the machine that ran the run.
+- per-run logs (metrics.jsonl, …) are only ever written by the machine that ran the run;
+- markdown notes (``runs/*/notes.md``) merge line by line (git's union merge), so notes
+  added on two machines to the same run are both kept.
 
 Setup::
 
@@ -58,6 +60,7 @@ GITIGNORE = """\
 GITATTRIBUTES = """\
 *.json merge=sxjson
 *.jsonl merge=union
+*.md merge=union
 """
 
 
@@ -133,7 +136,12 @@ def _remote_has_main(store: Store) -> bool:
 
 
 def _configure(store: Store) -> None:
-    """Per-clone git settings (merge driver); git does not share these, so every machine sets them."""
+    """Per-clone git settings (merge driver); git does not share these, so every machine sets them.
+    Also brings .gitignore/.gitattributes up to date in workspaces shared by an older sx."""
+    for name, text in ((".gitignore", GITIGNORE), (".gitattributes", GITATTRIBUTES)):
+        f = store.root / name
+        if not f.exists() or f.read_text() != text:
+            f.write_text(text)
     py = sys.executable.replace(" ", "\\ ")
     _git(store, "config", "merge.sxjson.name", "sx three-way JSON merge")
     _git(store, "config", "merge.sxjson.driver", f"{py} -m sx merge-json %O %A %B")
@@ -149,8 +157,6 @@ def init(store: Store, remote: str | None = None, device: str | None = None, che
     fresh = not is_repo(store)
     if fresh:
         _git(store, "init", "-q", "-b", "main")
-    (store.root / ".gitignore").write_text(GITIGNORE)
-    (store.root / ".gitattributes").write_text(GITATTRIBUTES)
     _configure(store)
     save_local(store, device=device, checkpoints_dir=checkpoints_dir)
     if remote:
