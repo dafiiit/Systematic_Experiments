@@ -357,6 +357,9 @@ def cmd_sync(a: argparse.Namespace) -> None:
     from . import sync
 
     store = _store()
+    if a.auto_sync is not None:
+        sync.save_local(store, auto_sync_min=a.auto_sync)
+        print(f"running runs sync every {a.auto_sync:g} min" if a.auto_sync > 0 else "running runs no longer sync on their own")
     if a.action == "init":
         r = sync.init(store, remote=a.remote, device=a.device, checkpoints_dir=a.checkpoints_dir)
         print(f"shared workspace {r['root']} as device '{r['device']}'" + (f" with {r['remote']}" if r["remote"] else ""))
@@ -723,6 +726,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--remote", help="init: git URL of an empty repository (first machine) or the shared one (others)")
     s.add_argument("--device", help="init: short tag for this machine, added to new ids (e.g. mba, pc)")
     s.add_argument("--checkpoints-dir", help="init: folder synced by e.g. Google Drive to mirror checkpoints into")
+    s.add_argument("--auto-sync", type=float, metavar="MIN",
+                   help="minutes between automatic syncs of a running run on this machine (0 = off; default 3)")
     s.add_argument("--no-push", action="store_true")
     s.set_defaults(fn=cmd_sync)
 

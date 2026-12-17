@@ -77,3 +77,33 @@ def test_two_machines(tmp_path, monkeypatch):
     assert not (b.root / "sx.db").read_bytes() == b""  # db stays local
     tracked = subprocess.run(["git", "-C", str(a.root), "ls-files"], capture_output=True, text=True).stdout
     assert "sx.db" not in tracked and "local.json" not in tracked
+
+
+def test_running_run_syncs_on_its_own(tmp_path, monkeypatch):
+    """In a shared workspace a run pushes itself when it starts and ends (other machines see it live)."""
+    import time
+
+    import sx
+    from sx import sync as sxsync
+    from sx.store import Store
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+    a = Store(tmp_path / "a" / ".sx")
+    monkeypatch.setenv("SX_DIR", str(a.root))
+    sxsync.init(a, remote=str(remote), device="mac")
+    sxsync.sync(a)
+    monkeypatch.setenv("SX_AUTOSYNC", "0.01")
+    run = sx.init(config={"lr": 1.0})
+    run.log({"loss": 1.0}, step=1)
+    run.finish()
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        out = subprocess.run(["git", "--git-dir", str(remote), "log", "--format=%s", "main"], capture_output=True, text=True).stdout
+        files = subprocess.run(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main"], capture_output=True, text=True).stdout
+        if f"runs/{run.id}/metrics.jsonl" in files and '"finished"' in subprocess.run(
+                ["git", "--git-dir", str(remote), "show", f"main:runs/{run.id}/manifest.json"], capture_output=True, text=True).stdout:
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"run not pushed: {out}")

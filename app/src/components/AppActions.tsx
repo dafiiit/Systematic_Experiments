@@ -6,11 +6,11 @@ import { fmtAgo } from "../fmt";
 /* ------------------------------------------------------------------ sync */
 
 const AUTO_KEY = "sx.autosync"; // minutes between automatic syncs, "0" = off
-export const AUTO_OPTIONS = [0, 5, 15, 30, 60];
+export const AUTO_OPTIONS = [0, 2, 5, 15, 30, 60];
 
 export function getAutoSync(): number {
   const v = localStorage.getItem(AUTO_KEY);
-  return v === null ? 15 : Number(v) || 0;
+  return v === null ? 5 : Number(v) || 0;
 }
 
 export function setAutoSync(min: number) {

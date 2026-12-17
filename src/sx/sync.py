@@ -233,9 +233,37 @@ def _commit(store: Store, message: str) -> bool:
 
 
 def sync(store: Store, push: bool = True) -> dict:
-    """Commit local changes, merge the remote's, rebuild the index, push. Safe to run any time."""
+    """Commit local changes, merge the remote's, rebuild the index, push. Safe to run any time
+    (also from several processes at once: they take turns)."""
     if not is_repo(store):
         raise RuntimeError("this workspace is not shared yet: run `sx sync init --remote <git url>` first")
+    with _sync_lock(store):
+        return _sync(store, push)
+
+
+class _sync_lock:
+    """Exclusive lock per workspace (running runs sync on their own, the app or a person may too)."""
+
+    def __init__(self, store: Store):
+        self.path = store.root / ".git" / "sx-sync.lock"
+        self.f = None
+
+    def __enter__(self) -> "_sync_lock":
+        try:
+            import fcntl
+
+            self.f = open(self.path, "w")
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        except ImportError:  # Windows: no lock
+            pass
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.f:
+            self.f.close()  # releases the lock
+
+
+def _sync(store: Store, push: bool) -> dict:
     _configure(store)
     tag = device_tag(store) or "?"
     out: dict[str, Any] = {"device": tag, "skipped_large": _oversized(store), "conflicts": []}

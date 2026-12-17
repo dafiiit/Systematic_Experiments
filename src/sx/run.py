@@ -90,6 +90,7 @@ class Run:
         self._auto_step = 0
         self._finished = False
         self._lock = threading.RLock()
+        self._autosync = None
         self._out_file = None
         self._orig_streams = None
         if capture_output and not os.environ.get("SX_OUTPUT_CAPTURED"):
@@ -339,6 +340,9 @@ class Run:
             if self._out_file:
                 self._out_file.close()
                 self._out_file = None
+            if self._autosync:
+                self._autosync.stop(final=True)  # share the finished run (waits ≤ 30 s)
+                self._autosync = None
         with _lock:
             if _current is self:
                 _current = None
@@ -643,6 +647,9 @@ def init(
         run = Run(store, m, stop_on_nan=stop_on_nan, capture_output=capture_output)
         _current = run
         _install_hooks()
+        from . import livesync
+
+        run._autosync = livesync.start(run)  # shared workspace: other machines see the run while it trains
         return run
 
 
