@@ -76,6 +76,8 @@ The same quality function runs on every runtime (`torch` on cpu/mps/cuda, `onnxr
   npm run tauri build    # → app/src-tauri/target/release/bundle/macos/Systematic Experiments.app
   ```
 
+  Copy the built app to `/Applications` (`ditto "app/src-tauri/target/release/bundle/macos/Systematic Experiments.app" "/Applications/Systematic Experiments.app"`): macOS lists only apps in the Applications folders under *Apps* and in Launchpad.
+
 - **Linux:** `sx app` serves the web UI locally and opens it in a Chrome/Chromium app window (or the default
   browser). `sx app --install` adds *Systematic Experiments* to the app launcher (GNOME "Show Apps", KDE, …).
 
