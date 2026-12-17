@@ -593,7 +593,7 @@ def _install_launcher(port: int) -> Path:
         "[Desktop Entry]\nType=Application\nName=Systematic Experiments\nGenericName=ML experiment tracker\n"
         "Comment=Reproducible, shareable ML experiments (sx)\n"
         f'Exec="{sys.executable}" -m sx app --port {port}\nIcon={icon}\nTerminal=false\n'
-        "Categories=Development;Science;\nKeywords=sx;experiments;ml;\nStartupWMClass=sx-app\n")
+        "Categories=Development;\nKeywords=sx;experiments;ml;\nStartupWMClass=sx-app\n")
     entry.chmod(0o755)
     if shutil.which("update-desktop-database"):
         subprocess.run(["update-desktop-database", str(entry.parent)], capture_output=True)
